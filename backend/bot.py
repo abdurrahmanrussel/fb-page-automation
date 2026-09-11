@@ -18,7 +18,7 @@ import requests
 
 import memory
 from ai_engine import TenantAI
-from pricing import fetch_pricing, format_pricing_context
+from pricing import detect_operators, fetch_pricing, format_pricing_context, is_pricing_relevant
 from tenant import Tenant
 
 memory.init_db()
@@ -85,6 +85,17 @@ class TenantBot:
     def _log(self, level, msg, *args):
         getattr(logger, level)("[%s] " + msg, self.slug, *args)
 
+    def _pricing_context_for(self, text: str) -> str:
+        """Only attach the live pricing sheet when the message is actually
+        about pricing, and only the named operator(s) — not all 5 every
+        time. format_pricing_context() ships ~12-13KB of Bangla text; most
+        comments/messages aren't pricing questions at all, so this was
+        pure waste on every single reply for the 3 reseller tenants."""
+        if not self.t.pricing_sheet_url or not is_pricing_relevant(text):
+            return ""
+        operators = detect_operators(text)
+        return format_pricing_context(self.t.pricing_sheet_url, operators or None)
+
     # ── Comment polling ────────────────────────────────────────────────────────
 
     def _get_recent_posts(self):
@@ -145,11 +156,7 @@ class TenantBot:
                 if reply:
                     post_text = post.get("message") or post.get("story") or ""
                     comment_text = comment.get("message", "")
-                    pricing_ctx = (
-                        format_pricing_context(self.t.pricing_sheet_url)
-                        if self.t.pricing_sheet_url
-                        else ""
-                    )
+                    pricing_ctx = self._pricing_context_for(comment_text)
                     ai_reply = self.ai.generate_comment_reply(comment_text, post_text, pricing_ctx)
                     if ai_reply.strip() == "NO_REPLY_NEEDED":
                         self._log("info", "Skipping comment %s — no reply needed", cid)
@@ -334,11 +341,7 @@ class TenantBot:
         if len(db_history) >= len(history):
             history = db_history
 
-        pricing_ctx = (
-            format_pricing_context(self.t.pricing_sheet_url)
-            if self.t.pricing_sheet_url
-            else ""
-        )
+        pricing_ctx = self._pricing_context_for(user_text)
         memory.save_message(self.slug, sender_id, "user", user_text)
         ai_reply = self.ai.generate_inbox_reply(user_text, history, pricing_ctx)
         if ai_reply.strip() == "NO_REPLY_NEEDED":

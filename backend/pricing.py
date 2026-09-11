@@ -23,6 +23,45 @@ _cache: dict[str, tuple[float, dict]] = {}
 
 _COLUMNS = ["robi", "airtel", "grameenphone", "ryze", "banglalink"]
 
+# Bandwidth guard: the full 5-operator sheet is ~12-13KB of Bangla text.
+# format_pricing_context() used to attach ALL of it to every single comment
+# and inbox reply for the reseller tenants — including replies to comments
+# that have nothing to do with pricing at all. These let the caller narrow
+# it down: attach nothing when the message isn't pricing-related, and only
+# the one operator's block when a specific operator is named (the common
+# case), falling back to all 5 only when pricing-relevant but ambiguous.
+_OPERATOR_TRIGGERS = {
+    "grameenphone": ["gp", "gb", "গ্রামীণ", "grameen"],
+    "banglalink": ["bl", "banglalink", "বাংলালিংক"],
+    "robi": ["robi", "রবি"],
+    "airtel": ["airtel", "এয়ারটেল"],
+    "ryze": ["ryze", "রাইজ"],
+}
+_GENERIC_PRICING_WORDS = [
+    "দাম", "price", "প্যাকেজ", "package", "অফার", "offer", "রিচার্জ",
+    "recharge", "তালিকা", "list", "কত", "জিবি", "মিনিট", "mb", "min",
+    "bkash", "বিকাশ", "নগদ", "nagad", "পেমেন্ট", "payment", "নাম্বার", "number",
+]
+
+
+def detect_operators(text: str) -> list[str]:
+    """Which operator(s) a message names, if any. Cheap substring match —
+    good enough to decide what to attach, not meant to replace the AI's own
+    (more thorough) operator-recognition rules in the prompt itself."""
+    if not text:
+        return []
+    t = text.lower()
+    return [op for op, kws in _OPERATOR_TRIGGERS.items() if any(kw in t for kw in kws)]
+
+
+def is_pricing_relevant(text: str) -> bool:
+    if not text:
+        return False
+    t = text.lower()
+    if detect_operators(text):
+        return True
+    return any(kw in t for kw in _GENERIC_PRICING_WORDS)
+
 
 def _sheet_id(url: str) -> str:
     # https://docs.google.com/spreadsheets/d/<ID>/edit?...
@@ -54,8 +93,14 @@ def fetch_pricing(sheet_url: str) -> dict:
     return data
 
 
-def format_pricing_context(sheet_url: str) -> str:
-    """Formats the live sheet into a system-message block for the AI."""
+def format_pricing_context(sheet_url: str, operators: list[str] | None = None) -> str:
+    """Formats the live sheet into a system-message block for the AI.
+
+    `operators`, when given, limits the block to just those operators —
+    the common case is a customer naming one operator, so there's no
+    reason to ship the other four's data on every reply. None/empty means
+    include all five (generic pricing question, operator not identified).
+    """
     data = fetch_pricing(sheet_url)
     if not data:
         return ""
@@ -66,9 +111,10 @@ def format_pricing_context(sheet_url: str) -> str:
         "ryze": "Ryze",
         "banglalink": "Banglalink",
     }
+    keys = operators if operators else labels.keys()
     parts = ["📋 আজকের লাইভ দামের তালিকা (শুধু এই তথ্য ব্যবহার করবে, নিজে থেকে দাম বানাবে না):"]
-    for key, label in labels.items():
+    for key in keys:
         text = data.get(key, "")
         if text:
-            parts.append(f"\n--- {label} ---\n{text}")
+            parts.append(f"\n--- {labels[key]} ---\n{text}")
     return "\n".join(parts)
