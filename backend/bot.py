@@ -452,6 +452,8 @@ class TenantBot:
         except Exception as e:
             self._log("error", "IG publish error: %s", e)
             return False
+
+    def _get_next_post(self):
         """Fetch next queued post from the tenant's Google Sheet queue."""
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
