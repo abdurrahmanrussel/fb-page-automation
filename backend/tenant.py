@@ -52,6 +52,10 @@ class Tenant:
     app_secret: str = ""
     verify_token: str = ""
 
+    # Instagram cross-posting (optional)
+    instagram_enabled: bool = False
+    instagram_user_id: str = ""
+
     # Google Sheets content queue
     google_script_url: str = ""
     # Live operator pricing sheet (public CSV export, no auth) — injected as
@@ -127,6 +131,8 @@ class Tenant:
             app_secret=_env(data.get("app_secret_env")),
             verify_token=_env(data.get("verify_token_env")),
             google_script_url=_env(data.get("google_script_url_env")),
+            instagram_enabled=data.get("instagram_enabled", False),
+            instagram_user_id=_env(data.get("instagram_user_id_env")),
             pricing_sheet_url=data.get("pricing_sheet_url", ""),
             contact_number=data.get("contact_number", ""),
             email=data.get("email", ""),

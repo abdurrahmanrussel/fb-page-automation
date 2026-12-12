@@ -80,6 +80,9 @@ class TenantBot:
 
         self._stop = False
 
+        # Instagram user ID cache (resolved from FB page on first use)
+        self._ig_user_id: str = ""
+
     # ── Logging helpers ────────────────────────────────────────────────────────
 
     def _log(self, level, msg, *args):
@@ -371,7 +374,84 @@ class TenantBot:
             self._log("error", "Auto-post failed: %s", resp.text)
         return resp.ok
 
-    def _get_next_post(self):
+    def _get_instagram_user_id(self) -> str:
+        """Resolve the Instagram Business Account ID linked to this FB page.
+        Cached after first successful lookup."""
+        if self._ig_user_id:
+            return self._ig_user_id
+        try:
+            resp = requests.get(
+                f"{GRAPH}/{self.t.page_id}",
+                params={
+                    "fields": "instagram_business_account",
+                    "access_token": self.t.page_access_token,
+                },
+                timeout=10,
+            )
+            if resp.ok:
+                ig_data = resp.json().get("instagram_business_account", {})
+                ig_id = ig_data.get("id", "")
+                if ig_id:
+                    self._ig_user_id = ig_id
+                    self._log("info", "Resolved Instagram user ID: %s", ig_id)
+                    return ig_id
+            self._log("warning", "No Instagram Business Account linked to page %s", self.t.page_id)
+        except Exception as e:
+            self._log("error", "Failed to resolve Instagram user ID: %s", e)
+        return ""
+
+    def _post_to_instagram(self, message: str, image_url: str):
+        """Cross-post to Instagram. Requires an image (IG has no text-only posts)."""
+        if not image_url:
+            self._log("info", "Skipping Instagram — no image for this post.")
+            return False
+
+        ig_user_id = self.t.instagram_user_id or self._get_instagram_user_id()
+        if not ig_user_id:
+            self._log("warning", "Skipping Instagram — no IG Business Account found.")
+            return False
+
+        # Step 1: Create media container
+        try:
+            resp = requests.post(
+                f"{GRAPH}/{ig_user_id}/media",
+                data={
+                    "image_url": image_url,
+                    "caption": message,
+                    "access_token": self.t.page_access_token,
+                },
+                timeout=15,
+            )
+            if not resp.ok:
+                self._log("error", "IG media creation failed: %s", resp.text)
+                return False
+            container_id = resp.json().get("id", "")
+            if not container_id:
+                self._log("error", "IG media creation returned no container ID.")
+                return False
+        except Exception as e:
+            self._log("error", "IG media creation error: %s", e)
+            return False
+
+        # Step 2: Publish the media container
+        try:
+            resp = requests.post(
+                f"{GRAPH}/{ig_user_id}/media_publish",
+                data={
+                    "creation_id": container_id,
+                    "access_token": self.t.page_access_token,
+                },
+                timeout=15,
+            )
+            if resp.ok:
+                self._log("info", "Instagram post published. ID: %s", resp.json().get("id", ""))
+                return True
+            else:
+                self._log("error", "IG publish failed: %s", resp.text)
+                return False
+        except Exception as e:
+            self._log("error", "IG publish error: %s", e)
+            return False
         """Fetch next queued post from the tenant's Google Sheet queue."""
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
@@ -531,6 +611,8 @@ class TenantBot:
                 self._log("info", "No post available for %s — skipping.", post_time)
                 continue
             self._post_to_page(post_text, image_url)
+            if self.t.instagram_enabled:
+                self._post_to_instagram(post_text, image_url)
             self._log("info", "Auto-post done at %s.", post_time)
 
     # ── Main loop ──────────────────────────────────────────────────────────────

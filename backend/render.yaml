@@ -60,6 +60,8 @@ services:
         sync: false
       - key: PRIMESEEDBD_GOOGLE_SCRIPT_URL
         sync: false
+      - key: PRIMESEEDBD_INSTAGRAM_USER_ID
+        sync: false
       # ── Tenant: মা ও শিশুর যত্ন a to z ──
       - key: MOTHER_BABY_APP_ID
         sync: false

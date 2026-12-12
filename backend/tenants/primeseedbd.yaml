@@ -7,6 +7,10 @@ app_secret_env: PRIMESEEDBD_APP_SECRET
 verify_token_env: PRIMESEEDBD_VERIFY_TOKEN
 google_script_url_env: PRIMESEEDBD_GOOGLE_SCRIPT_URL
 
+# Cross-post to Instagram (requires IG Business Account linked to FB page)
+instagram_enabled: true
+instagram_user_id_env: PRIMESEEDBD_INSTAGRAM_USER_ID
+
 # TODO: replace with real contact number
 contact_number: "01XXX-XXXXXX"
 email: abdurrahmanrussel777@gmail.com
