@@ -17,7 +17,7 @@
  *         Web app → Execute as Me → Anyone → Deploy. Put the /exec URL in .env.
  */
 
-var FOLDER_ID = '1YVwkNkUGgAXTX-xkm0taohUt4R3T7Hi8'; // ← change to your tenant's Drive folder ID
+var FOLDER_ID = '1EoF0dEYPL6prxpLMW6bB5SCY_4-0Mtvs'; // ← change to your tenant's Drive folder ID
 
 function doGet(e) {
   var action = e.parameter.action;

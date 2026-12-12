@@ -9,7 +9,7 @@
 #    bash upload_primeseedbd.sh
 # ──────────────────────────────────────────────────────
 
-SCRIPT_URL="https://script.google.com/macros/s/AKfycbw9EurkCdMnqOBd-nmYJYjVtxcZlb2I-LJJVZq_pnAH9eOPTTJVkd1ckRRkB-BFTybb/exec"
+SCRIPT_URL="https://script.google.com/macros/s/AKfycbwMv8YE9lc5hOH3awaNY_9w_hB1VsDUTEagpFrTkOMayddFtA-G5rgndz3dW0o2uD7Q/exec"
 
 echo "Clearing old posts..."
 curl -sL "$SCRIPT_URL?action=clear"
