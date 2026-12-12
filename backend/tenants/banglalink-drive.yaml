@@ -1,5 +1,6 @@
 slug: banglalink-drive
 name: বাংলালিংক ড্রাইভ by Rahul Hasan
+enabled: false
 page_id_env: BLDRIVE_PAGE_ID
 page_access_token_env: BLDRIVE_PAGE_ACCESS_TOKEN
 app_id_env: BLDRIVE_APP_ID

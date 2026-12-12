@@ -1,5 +1,6 @@
 slug: sokol-sim-offer
 name: সকল সিমের ইন্টারনেট এবং মিনিট অফার
+enabled: false
 page_id_env: SOKOLSIM_PAGE_ID
 page_access_token_env: SOKOLSIM_PAGE_ACCESS_TOKEN
 app_id_env: SOKOLSIM_APP_ID

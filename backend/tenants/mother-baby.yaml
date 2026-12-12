@@ -1,5 +1,6 @@
 slug: mother-baby
 name: "মা ও শিশুর যত্ন a to z"
+enabled: false
 page_id_env: MOTHER_BABY_PAGE_ID
 page_access_token_env: MOTHER_BABY_PAGE_ACCESS_TOKEN
 app_id_env: MOTHER_BABY_APP_ID

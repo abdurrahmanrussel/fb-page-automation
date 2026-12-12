@@ -1,5 +1,6 @@
 slug: rahul-hasan-offer-point
 name: Rahul Hasan Offer Point
+enabled: false
 page_id_env: RAHULHASAN_PAGE_ID
 page_access_token_env: RAHULHASAN_PAGE_ACCESS_TOKEN
 app_id_env: RAHULHASAN_APP_ID

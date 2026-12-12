@@ -41,6 +41,10 @@ class Tenant:
     name: str
     raw: dict
 
+    # Master on/off switch — set `enabled: false` in a tenant YAML to pause
+    # that page without deleting its config or credentials.
+    enabled: bool = True
+
     # Facebook credentials (resolved from env)
     page_id: str = ""
     page_access_token: str = ""
@@ -116,6 +120,7 @@ class Tenant:
             slug=data.get("slug", "unknown"),
             name=data.get("name", "Unknown"),
             raw=data,
+            enabled=data.get("enabled", True),
             page_id=_env(data.get("page_id_env")),
             page_access_token=_env(data.get("page_access_token_env")),
             app_id=_env(data.get("app_id_env")),
@@ -173,6 +178,9 @@ def load_all_tenants() -> list[Tenant]:
             if not data:
                 continue
             t = Tenant.from_dict(data)
+            if not t.enabled:
+                logger.info("Skipping tenant %s — disabled (enabled: false).", t.slug)
+                continue
             if t.is_configured:
                 tenants.append(t)
                 logger.info("Loaded tenant: %s (%s)", t.slug, t.name)

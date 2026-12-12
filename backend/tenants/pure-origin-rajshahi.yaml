@@ -1,5 +1,6 @@
 slug: pure-origin-rajshahi
 name: Pure Origin Rajshahi
+enabled: false
 page_id_env: PURE_ORIGIN_PAGE_ID
 page_access_token_env: PURE_ORIGIN_PAGE_ACCESS_TOKEN
 app_id_env: PURE_ORIGIN_APP_ID

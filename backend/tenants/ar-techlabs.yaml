@@ -1,5 +1,6 @@
 slug: ar-techlabs
 name: AR TechLabs
+enabled: false
 page_id_env: AR_TECHLABS_PAGE_ID
 page_access_token_env: AR_TECHLABS_PAGE_ACCESS_TOKEN
 app_id_env: AR_TECHLABS_APP_ID
