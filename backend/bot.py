@@ -733,9 +733,9 @@ class TenantBot:
         downloaded first then uploaded via a chunked resumable upload. The
         official googleapiclient handles 8 MB chunks and automatic retries
         (mirrors the standalone `upload_to_youtube.py` helper). Images and
-        text-only posts are skipped — YouTube has no image post type. The caption
-        becomes the video description and its first line the title (capped at
-        100 chars). Videos are published as public.
+        text-only posts are skipped — YouTube has no image post type. The first
+        sentence of the caption becomes the title (capped at 100 chars) and the
+        remainder becomes the description. Videos are published as public.
 
         Requires Google OAuth credentials (client id/secret + a one-time refresh
         token obtained via `youtube_oauth.py`). The `youtube.upload` scope is
@@ -752,9 +752,21 @@ class TenantBot:
             return False
 
         # Derive title (max 100 chars) + description from the caption.
+        # First sentence → title; the remainder → description. A sentence ends at
+        # the first of . ! ? or the Bengali danda (।) followed by whitespace.
+        # When the caption has no such terminator, fall back to the first line as
+        # the title and the rest (if any) as the description.
         caption = (message or "").strip() or "Prime Seed BD"
-        title = caption.split("\n")[0][:100]
-        description = caption
+        m = re.match(r"^(.*?[.!?।])\s+", caption, re.DOTALL)
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()[:100]
+            description = caption[m.end():].strip()
+        else:
+            parts = caption.split("\n", 1)
+            title = parts[0].strip()[:100]
+            description = parts[1].strip() if len(parts) > 1 else ""
+        if not title:
+            title = caption[:100]
 
         tmp_path = None
         try:
