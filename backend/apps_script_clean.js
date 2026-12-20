@@ -2,13 +2,21 @@
 // Column A = post text, Column B = media filename (e.g. "01.jpg" image OR "reel.mp4" video)
 // Column C = AI_Made? ("yes" or blank = AI-generated [flagged on each platform];
 //            "no" = not AI-generated, no AI-disclosure flag sent)
-// Endpoints (all GET):
-//   ?action=add&post=...&image=01.jpg&ai=yes  -> append post with linked media + AI flag
-//   ?action=list                        -> list all queued posts
-//   ?action=clear                       -> delete all queued posts
-//   ?                                    -> pop next post + media, delete row
+// Endpoints:
+//   GET  ?action=add&post=...&image=01.jpg&ai=yes  -> append post with linked media + AI flag
+//   GET  ?action=list                        -> list all queued posts
+//   GET  ?action=clear                       -> delete all queued posts
+//   GET  ?                                    -> pop next post + media, delete row
 //                                        returns {post, image, ai_generated} for images OR
 //                                        {post, video, ai_generated} for videos (by extension)
+//   POST urlencoded form fields               -> upload a media file into the Drive folder;
+//                                        if a `post` field is also sent, queue it in the same
+//                                        request (upload + queue atomically). Replaces any
+//                                        same-name file and sets "anyone with link" sharing so
+//                                        the bot can fetch the media.
+//     fields: file_b64=<base64 file bytes> (required), post=<caption> (optional),
+//             ai=<yes|no> (optional, default yes), name=<filename>, mime=<type>
+//     -> {status:'added'|'uploaded'|'error', name, id, url}
 
 var FOLDER_ID = '1EoF0dEYPL6prxpLMW6bB5SCY_4-0Mtvs';
 
@@ -25,6 +33,15 @@ function isImageName(name) { return IMAGE_EXTS.indexOf(fileExt(name)) >= 0; }
 function driveDownloadUrl(file) {
   return 'https://drive.google.com/uc?export=download&id=' + file.getId();
 }
+
+// Run this ONCE from the Apps Script editor (▶ Run -> authDrive) to force the
+// authorization dialog to include the Google Drive scope (needed by doPost
+// uploads). Grant "Drive" permission when prompted. Safe to leave here.
+function authDrive() {
+  var f = DriveApp.getFolderById(FOLDER_ID);
+  return f.getName();
+}
+
 
 function doGet(e) {
   ensureHeaders();
@@ -43,6 +60,55 @@ function doGet(e) {
 
   return ContentService
     .createTextOutput(JSON.stringify(result))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  // Upload a media file into the Drive folder. Expects urlencoded form fields
+  // (see header). If `post` is also supplied, the post is queued in the same
+  // request so callers can upload + queue with a single POST.
+  ensureHeaders();
+  try {
+    var p = (e && e.parameter) ? e.parameter : {};
+    if (!p.file_b64) {
+      return jsonOut({ status: 'error', message: 'Missing file_b64 form field.', receivedKeys: Object.keys(p) });
+    }
+    var name = String(p.name || '').trim() || 'upload';
+    var mime = String(p.mime || '').trim() || 'application/octet-stream';
+    var blob = Utilities.newBlob(Utilities.base64Decode(String(p.file_b64)), mime, name);
+    var folder = DriveApp.getFolderById(FOLDER_ID);
+    // Replace any same-name file in the folder to avoid duplicates.
+    var existing = folder.getFilesByName(name);
+    while (existing.hasNext()) {
+      existing.next().setTrashed(true);
+    }
+    var file = folder.createFile(blob);
+    // Bot fetches media via the public download URL, so expose it anyone-with-link.
+    try {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    } catch (shErr) {
+      // Sharing calls can fail on some shared-drive setups; the folder's own
+      // anyone-with-link sharing usually covers the bot already.
+    }
+    var result = { status: 'uploaded', name: file.getName(), id: file.getId(), url: driveDownloadUrl(file) };
+    if (p.post) {
+      var aiVal = (p.ai === undefined || p.ai === null || p.ai === '') ? 'yes' : String(p.ai);
+      var addRes = addPost(String(p.post), file.getName(), aiVal);
+      if (addRes && addRes.status === 'added') {
+        result.status = 'added';
+      } else {
+        result.addError = addRes;
+      }
+    }
+    return jsonOut(result);
+  } catch (err) {
+    return jsonOut({ status: 'error', message: String(err) });
+  }
+}
+
+function jsonOut(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
 

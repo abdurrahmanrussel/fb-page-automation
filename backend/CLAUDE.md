@@ -48,7 +48,7 @@ backend/
 ├── add_post.py           # CLI: upload posts to a sheet-queue tenant's Google Sheet
 ├── post_offer.py         # CLI: post a one-off offer to a tenant's page
 ├── download_images.py    # CLI: download images by keyword (tenant-agnostic)
-├── apps_script.js        # Reference Google Apps Script for the Sheet (subfolder-aware)
+├── apps_script_clean.js  # Reference Google Apps Script for the Sheet (subfolder-aware)
 ├── posts_<slug>.txt      # Local content queue per sheet-queue tenant
 ├── render.yaml            # Render deploy config (all tenant env vars)
 ├── requirements.txt
@@ -97,7 +97,7 @@ image. Used by `mother-baby`.
 
 ### 3. Sheet queue (`google_script_url_env` set, no `post_prompt`)
 Original mode — `_get_next_post` pops a pre-written post + random image from
-the tenant's Google Sheet queue via Apps Script. See `apps_script.js`;
+the tenant's Google Sheet queue via Apps Script. See `apps_script_clean.js`;
 `getRandomImage()` picks a random topic *subfolder* first if the Drive folder
 has subfolders, else falls back to flat files in the root folder — falls back
 to `null` (text-only post) if the folder is empty/missing rather than failing
@@ -148,7 +148,7 @@ prompts**, it's what prevents the AI quoting the wrong operator's prices:
    token (`expires_at: 0` = never expires). Full list in `PERMISSIONS.md`.
 
 4. **If using sheet-queue mode**: set up a Google Sheet + Apps Script
-   (`apps_script.js`) for the content queue. Paste the `/exec` URL into the
+   (`apps_script_clean.js`) for the content queue. Paste the `/exec` URL into the
    env var. Deployment must be Web App, Execute as **Me**, access **Anyone**.
 
 5. Restart — the new tenant starts automatically.

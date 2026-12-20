@@ -32,7 +32,7 @@ A tenant's YAML determines which mode `bot.py` uses at each scheduled slot — c
 
 2. **Topic rotation** (`post_prompt` + `post_topics` set, no `post_plan`) — AI generates the caption from a topic that rotates daily (day-of-year based) through `post_topics`, so a tenant with fewer schedule slots than topics still avoids repeats. Text-only. Used by `mother-baby`.
 
-3. **Sheet queue** (`google_script_url_env` set, no `post_prompt`) — pulls a pre-written post + linked media (image **or** video reel) from a Google Sheet content queue via Apps Script (`apps_script.js`). Column B holds the media filename; a `.mp4`/`.mov` is posted as a video (FB video / IG Reel / Threads video), an image as a photo. Default/original mode.
+3. **Sheet queue** (`google_script_url_env` set, no `post_prompt`) — pulls a pre-written post + linked media (image **or** video reel) from a Google Sheet content queue via Apps Script (`apps_script_clean.js`). Column B holds the media filename; a `.mp4`/`.mov` is posted as a video (FB video / IG Reel / Threads video), an image as a photo. Default/original mode.
 
 ## Architecture
 ```
@@ -48,7 +48,7 @@ backend/
 │                          #   schedule, catalogue/plan
 ├── add_post.py            # CLI: upload posts_<slug>.txt to a Sheet-queue tenant
 ├── post_offer.py          # CLI: post a one-off offer to a tenant's page
-├── apps_script.js         # Google Apps Script for the Sheet content queue
+├── apps_script_clean.js   # Google Apps Script for the Sheet content queue
 │                          #   (subfolder-aware image scan, falls back to flat)
 └── render.yaml            # Render deploy config — all tenant env var keys
 ```
