@@ -34,6 +34,9 @@ memory.init_db()
 logger = logging.getLogger(__name__)
 
 GRAPH = "https://graph.facebook.com/v25.0"
+# The Reels AI label (is_ai_generated) is documented for v27.0.
+GRAPH_REELS = "https://graph.facebook.com/v27.0"
+REELS_UPLOAD = "https://rupload.facebook.com/video-upload/v27.0"
 THREADS = "https://graph.threads.com/v1.0"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 BUFFER_API = "https://api.buffer.com"
@@ -393,83 +396,99 @@ class TenantBot:
             self._log("error", "Auto-post failed: %s", resp.text)
         return resp.ok
 
-    def _poll_fb_video(self, video_id: str, label: str, max_wait: int = 300, interval: int = 10) -> bool:
-        """Poll a Facebook video object until async processing finishes.
-
-        Facebook populates the `source` field (raw playable URL) and/or reports
-        processing_progress=100 once the uploaded video is transcoded and ready
-        to publish. Returns True once ready, False on error or timeout.
-        """
+    def _poll_fb_reel(self, video_id: str, max_wait: int = 300, interval: int = 10) -> str:
+        """Wait for a finished reel to go live: "published", "error" or "timeout"."""
         deadline = time.time() + max_wait
         while time.time() < deadline:
             try:
                 resp = requests.get(
-                    f"{GRAPH}/{video_id}",
-                    params={"fields": "status,source", "access_token": self.t.page_access_token},
+                    f"{GRAPH_REELS}/{video_id}",
+                    params={"fields": "status", "access_token": self.t.page_access_token},
                     timeout=15,
                 )
                 if resp.ok:
-                    body = resp.json()
-                    if body.get("source"):
-                        return True
-                    st = body.get("status") or {}
-                    progress = st.get("processing_progress", 0) or 0
-                    phase = (st.get("processing_phase") or "").lower()
-                    state = (st.get("video_state") or "").lower()
-                    if progress >= 100 or phase in ("completed", "complete", "done") or state in ("ready", "published"):
-                        return True
-                    if state == "error":
-                        self._log("error", "%s processing error: %s", label, st)
-                        return False
+                    st = resp.json().get("status") or {}
+                    phases = [st.get(k) or {} for k in ("uploading_phase", "processing_phase", "publishing_phase")]
+                    if phases[2].get("status") == "complete":
+                        return "published"
+                    if st.get("video_status") == "error" or any(
+                            ph.get("status") == "error" or ph.get("error") for ph in phases):
+                        self._log("error", "FB Reel processing error: %s", st)
+                        return "error"
             except Exception as e:
-                self._log("warning", "%s status poll error: %s", label, e)
+                self._log("warning", "FB Reel status poll error: %s", type(e).__name__)
             time.sleep(interval)
-        self._log("error", "%s processing timed out after %ss.", label, max_wait)
-        return False
+        return "timeout"
 
     def _post_fb_video(self, message: str, video_url: str, ai_generated: bool) -> bool:
-        """Publish a video to the Facebook Page.
+        """Publish a video to the Facebook Page as a Reel.
 
-        Preferred path is the Reels edge (`/{page-id}/video_reels`) because it is
-        the only Page video edge that supports the `is_ai_generated` AI-disclosure
-        flag. Reels are short (<=90s on most Pages); if the Reels upload or
-        publish step fails — e.g. the video is too long — we fall back to the
-        long-form `/{page-id}/videos` edge, which has no AI flag but accepts
-        longer videos. Returns True if the video was published on either edge.
+        Uses the Reels flow (start, upload, finish) because `is_ai_generated` is
+        only accepted there, on the finish step. The bytes are uploaded directly:
+        Meta refuses links to hosts whose robots.txt blocks it, as Drive's does.
+
+        Falls back to `/{page-id}/videos` (no AI flag) only when the reel
+        definitely wasn't published, so a video is never posted twice.
         """
-        # ── Try Reels edge first (supports is_ai_generated) ───────────────────
+        token = self.t.page_access_token
+        edge = f"{GRAPH_REELS}/{self.t.page_id}/video_reels"
+        finishing = False
         try:
-            draft = {
-                "video_state": "DRAFT",
-                "file_url": video_url,
-                "description": message,
-                "access_token": self.t.page_access_token,
-            }
-            if ai_generated:
-                draft["is_ai_generated"] = "true"
-            resp = requests.post(f"{GRAPH}/{self.t.page_id}/video_reels", data=draft, timeout=60)
-            if resp.ok:
-                body = resp.json()
-                video_id = body.get("video_id") or body.get("id")
-                if video_id and self._poll_fb_video(str(video_id), "FB reel"):
-                    pub = {
-                        "video_state": "PUBLISHED",
-                        "video_id": video_id,
-                        "access_token": self.t.page_access_token,
-                    }
-                    if ai_generated:
-                        pub["is_ai_generated"] = "true"
-                    presp = requests.post(f"{GRAPH}/{self.t.page_id}/video_reels", data=pub, timeout=30)
-                    if presp.ok:
-                        self._log("info", "FB Reel published. ID: %s", presp.json().get("post_id", video_id))
-                        return True
-                    self._log("warning", "FB Reel publish failed: %s", presp.text)
-                else:
-                    self._log("warning", "FB Reel draft created but processing did not complete.")
-            else:
-                self._log("warning", "FB Reel draft creation failed: %s", resp.text)
+            video = requests.get(video_url, timeout=120)
+            video.raise_for_status()
+            if not video.headers.get("Content-Type", "").startswith("video/"):
+                raise RuntimeError("Drive did not return a video file")
+
+            resp = requests.post(edge, data={"upload_phase": "start", "access_token": token}, timeout=60)
+            video_id = resp.json().get("video_id") if resp.ok else None
+            if not video_id:
+                raise RuntimeError(f"start failed: {resp.text[:300]}")
+
+            resp = requests.post(
+                f"{REELS_UPLOAD}/{video_id}",
+                headers={
+                    "Authorization": f"OAuth {token}",
+                    "Content-Type": "application/octet-stream",
+                    "offset": "0",
+                    "file_size": str(len(video.content)),
+                },
+                data=video.content,
+                timeout=300,
+            )
+            if not (resp.ok and resp.json().get("success")):
+                raise RuntimeError(f"upload failed: {resp.text[:300]}")
+
+            finishing = True
+            resp = requests.post(
+                edge,
+                data={
+                    "upload_phase": "finish",
+                    "video_id": video_id,
+                    "video_state": "PUBLISHED",
+                    "description": message,
+                    "is_ai_generated": "true" if ai_generated else "false",
+                    "access_token": token,
+                },
+                timeout=60,
+            )
+            if 400 <= resp.status_code < 500:
+                finishing = False
+                raise RuntimeError(f"publish failed: {resp.text[:300]}")
+
+            state = self._poll_fb_reel(video_id)
+            if state == "published":
+                self._log("info", "FB Reel published (ai=%s). ID: %s", ai_generated, video_id)
+                return True
+            if state == "timeout":
+                self._log("warning", "FB Reel still processing after 5 minutes, check the page. ID: %s", video_id)
+                return False
         except Exception as e:
-            self._log("warning", "FB Reel upload error: %s", e)
+            # Network errors can contain the request URL, so log only their type.
+            detail = e if isinstance(e, RuntimeError) else type(e).__name__
+            self._log("warning", "FB Reel error: %s", detail)
+            if finishing:
+                self._log("warning", "FB Reel may already be live, so not posting it again.")
+                return False
 
         # ── Fallback: long-form videos edge (no AI flag) ───────────────────────
         self._log("info", "FB: falling back to long-form /videos edge (no AI flag).")
