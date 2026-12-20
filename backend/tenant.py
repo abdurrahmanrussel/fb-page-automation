@@ -71,6 +71,13 @@ class Tenant:
     youtube_client_secret: str = ""
     youtube_refresh_token: str = ""
 
+    # TikTok cross-posting (optional), sent through Buffer: TikTok keeps posts
+    # private when they come from an API app it hasn't audited.
+    tiktok_enabled: bool = False
+    buffer_api_key: str = ""
+    buffer_organization_id: str = ""
+    buffer_tiktok_channel_id: str = ""
+
     # Google Sheets content queue
     google_script_url: str = ""
     # Live operator pricing sheet (public CSV export, no auth) — injected as
@@ -155,6 +162,10 @@ class Tenant:
             youtube_client_id=_env(data.get("youtube_client_id_env")),
             youtube_client_secret=_env(data.get("youtube_client_secret_env")),
             youtube_refresh_token=_env(data.get("youtube_refresh_token_env")),
+            tiktok_enabled=data.get("tiktok_enabled", False),
+            buffer_api_key=_env(data.get("buffer_api_key_env")),
+            buffer_organization_id=data.get("buffer_organization_id", ""),
+            buffer_tiktok_channel_id=data.get("buffer_tiktok_channel_id", ""),
             pricing_sheet_url=data.get("pricing_sheet_url", ""),
             contact_number=data.get("contact_number", ""),
             email=data.get("email", ""),

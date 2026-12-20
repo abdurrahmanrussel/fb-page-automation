@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 GRAPH = "https://graph.facebook.com/v25.0"
 THREADS = "https://graph.threads.com/v1.0"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+BUFFER_API = "https://api.buffer.com"
+BUFFER_UPLOADS = "https://uploads.buffer.com/uploads/url"
 POLL_INTERVAL = 5  # seconds
 BD_TZ = timedelta(hours=6)  # Bangladesh = UTC+6
 
@@ -827,6 +829,122 @@ class TenantBot:
                 except OSError:
                     pass
 
+    # ── TikTok cross-posting (through Buffer) ───────────────────────────────────
+
+    def _buffer_query(self, query: str, variables: dict) -> dict:
+        """Run one Buffer GraphQL request and return its `data`."""
+        resp = requests.post(
+            BUFFER_API,
+            headers={"Authorization": f"Bearer {self.t.buffer_api_key}"},
+            json={"query": query, "variables": variables},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise RuntimeError(body["errors"][0].get("message", "unknown Buffer error"))
+        return body["data"]
+
+    def _buffer_upload(self, video_url: str) -> str:
+        """Store a public video in Buffer and return its asset ID ("" on failure).
+        Uploading alone publishes nothing, so it is safe to retry."""
+        for attempt in range(3):
+            if attempt:
+                time.sleep(15)
+            try:
+                resp = requests.post(
+                    BUFFER_UPLOADS,
+                    headers={"Authorization": f"Bearer {self.t.buffer_api_key}", "Prefer": "wait=60"},
+                    json={"url": video_url, "metadata": {
+                        "name": "video.mp4",
+                        "organizationId": self.t.buffer_organization_id,
+                    }},
+                    timeout=120,
+                )
+                if not resp.ok:
+                    self._log("warning", "TikTok: Buffer upload failed (%s): %s", resp.status_code, resp.text[:300])
+                    continue
+                asset = resp.json()
+                for wait in (5, 10, 20, 40, 60, 60):
+                    if asset["status"] != "processing":
+                        break
+                    time.sleep(wait)
+                    edges = self._buffer_query(
+                        "query($input: AssetsInput!) { assets(input: $input) { edges { node { id status } } } }",
+                        {"input": {"organizationId": self.t.buffer_organization_id, "ids": [asset["id"]]}},
+                    )["assets"]["edges"]
+                    asset = edges[0]["node"] if edges else {"status": "failed"}
+                if asset["status"] == "ready":
+                    return asset["id"]
+                self._log("warning", "TikTok: Buffer could not store the video (%s).", asset["status"])
+            except Exception as e:
+                self._log("warning", "TikTok: Buffer upload error: %s", e)
+        self._log("error", "TikTok: video upload to Buffer failed, not posted.")
+        return ""
+
+    def _post_to_tiktok(self, message: str, video_url: str = None, ai_generated: bool = True):
+        """Cross-post a video to TikTok through Buffer.
+
+        Hands Buffer the video's Drive link, publishes it with `shareNow`, then
+        waits for the result so a TikTok rejection shows up in the logs.
+        createPost is never retried, so a video can't be posted twice.
+        """
+        if not video_url:
+            self._log("info", "Skipping TikTok — no video for this post.")
+            return False
+        if not (self.t.buffer_api_key and self.t.buffer_organization_id
+                and self.t.buffer_tiktok_channel_id):
+            self._log("warning", "Skipping TikTok — missing Buffer API key / organization / channel.")
+            return False
+
+        try:
+            # Step 1: Buffer fetches the video from its public Drive link.
+            asset_id = self._buffer_upload(video_url)
+            if not asset_id:
+                return False
+
+            # Step 2: publish now. TikTok video captions are capped at 2200 chars.
+            result = self._buffer_query(
+                """mutation($input: CreatePostInput!) {
+                  createPost(input: $input) {
+                    ... on PostActionSuccess { post { id } }
+                    ... on MutationError { message }
+                  }
+                }""",
+                {"input": {
+                    "channelId": self.t.buffer_tiktok_channel_id,
+                    "text": (message or "")[:2200],
+                    "assets": [{"video": {"id": asset_id}}],
+                    "mode": "shareNow",
+                    "schedulingType": "automatic",
+                    "needsApproval": False,
+                    "metadata": {"tiktok": {"isAiGenerated": ai_generated}},
+                }},
+            )["createPost"]
+            if not result.get("post"):
+                self._log("error", "TikTok: Buffer rejected the post: %s", result.get("message", result))
+                return False
+            post_id = result["post"]["id"]
+
+            # Step 3: wait for TikTok to accept it.
+            for _ in range(20):
+                time.sleep(15)
+                post = self._buffer_query(
+                    "query($input: PostInput!) { post(input: $input) "
+                    "{ status externalLink error { message } } }",
+                    {"input": {"id": post_id}},
+                )["post"]
+                if post["status"] == "sent":
+                    self._log("info", "TikTok video published. %s", post.get("externalLink") or post_id)
+                    return True
+                if post["status"] == "error":
+                    self._log("error", "TikTok publish failed: %s", (post.get("error") or {}).get("message", ""))
+                    return False
+            self._log("warning", "TikTok: no result after 5 minutes, check Buffer (post %s).", post_id)
+        except Exception as e:
+            self._log("error", "TikTok error: %s", e)
+        return False
+
     def _get_next_post(self):
         """Fetch next queued post from the tenant's Google Sheet queue.
 
@@ -1018,6 +1136,13 @@ class TenantBot:
                 # blocks the 5s comment/inbox poll loop.
                 threading.Thread(
                     target=self._post_to_youtube,
+                    args=(post_text, video_url, ai_generated),
+                    daemon=True,
+                ).start()
+            if self.t.tiktok_enabled:
+                # Upload + publish can take minutes, so keep it off the poll loop.
+                threading.Thread(
+                    target=self._post_to_tiktok,
                     args=(post_text, video_url, ai_generated),
                     daemon=True,
                 ).start()
