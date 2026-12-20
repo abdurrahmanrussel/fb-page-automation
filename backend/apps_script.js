@@ -1,15 +1,22 @@
 /**
  * Multi-Tenant Post Queue Apps Script (v2 — per-post image linking).
  *
- * Sheet layout (2 columns, row 1 = header):
+ * Sheet layout (3 columns, row 1 = header):
  *   Column A = post text (caption)
- *   Column B = image filename (e.g. "01.jpg") — file must exist in the Drive
- *              folder. If empty, a random image is picked (legacy fallback).
+ *   Column B = media filename — an image (e.g. "01.jpg") OR a video
+ *              (e.g. "reel.mp4"). File must exist in the Drive folder.
+ *              If empty, a random IMAGE is picked (legacy fallback; videos are
+ *              never served randomly — only when explicitly named).
+ *   Column C = AI_Made? — "yes" or blank = AI-generated (the post is
+ *              flagged as AI-made on each platform that supports it);
+ *              "no" = not AI-generated (no AI-disclosure flag is sent).
  *
  * Endpoints (all GET):
- *   ?                                    → pop next post + its image, delete row
- *   ?action=add&post=...&image=01.jpg    → append a post with a linked image
- *   ?action=add&post=...                 → append a post (no image / random)
+ *   ?                                    → pop next post + its media, delete row
+ *                                          (returns {post, image, ai_generated} for images,
+ *                                           {post, video, ai_generated} for videos — by ext)
+ *   ?action=add&post=...&image=01.jpg&ai=yes → append a post with linked media + AI flag
+ *   ?action=add&post=...                 → append a post (no media / random)
  *   ?action=list                         → list all queued posts
  *   ?action=clear                        → delete all queued posts
  *
@@ -19,12 +26,26 @@
 
 var FOLDER_ID = '1EoF0dEYPL6prxpLMW6bB5SCY_4-0Mtvs'; // ← change to your tenant's Drive folder ID
 
+var IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
+var VIDEO_EXTS = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'];
+
+function fileExt(name) {
+  if (!name) return '';
+  var i = name.lastIndexOf('.');
+  return i >= 0 ? name.slice(i + 1).toLowerCase() : '';
+}
+function isVideoName(name) { return VIDEO_EXTS.indexOf(fileExt(name)) >= 0; }
+function isImageName(name) { return IMAGE_EXTS.indexOf(fileExt(name)) >= 0; }
+function driveDownloadUrl(file) {
+  return 'https://drive.google.com/uc?export=download&id=' + file.getId();
+}
+
 function doGet(e) {
   var action = e.parameter.action;
   var result;
 
   if (action === 'add') {
-    result = addPost(e.parameter.post, e.parameter.image);
+    result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai);
   } else if (action === 'list') {
     result = listPosts();
   } else if (action === 'clear') {
@@ -44,10 +65,11 @@ function getSheet() {
 
 // ── Add ──────────────────────────────────────────────────────────────────────
 
-function addPost(post, image) {
+function addPost(post, image, ai) {
   if (!post) return { status: 'error', message: 'Missing post param' };
   var sheet = getSheet();
-  sheet.appendRow([post, image || '']);
+  var aiVal = (ai === undefined || ai === null || ai === '') ? 'yes' : ai;
+  sheet.appendRow([post, image || '', aiVal]);
   return { status: 'added' };
 }
 
@@ -57,11 +79,13 @@ function listPosts() {
   var sheet = getSheet();
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { posts: [] };
-  var values = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  var readCols = Math.max(3, sheet.getLastColumn());
+  var values = sheet.getRange(2, 1, lastRow - 1, readCols).getValues();
   var posts = [];
   for (var i = 0; i < values.length; i++) {
     if (values[i][0] !== '' && values[i][0] !== null) {
-      posts.push({ post: values[i][0], image: values[i][1] || '' });
+      var aiCell = (values[i][2] || '').toString().trim().toLowerCase();
+      posts.push({ post: values[i][0], image: values[i][1] || '', ai_generated: aiCell !== 'no' });
     }
   }
   return { posts: posts };
@@ -83,38 +107,46 @@ function clearQueue() {
 function popNextPost() {
   var sheet = getSheet();
   var lastRow = sheet.getLastRow();
-  if (lastRow < 2) return { post: null, image: null };
+  if (lastRow < 2) return { post: null, image: null, ai_generated: true };
 
-  var row = sheet.getRange(2, 1, 1, 2).getValues()[0];
+  var readCols = Math.max(3, sheet.getLastColumn());
+  var row = sheet.getRange(2, 1, 1, readCols).getValues()[0];
   var post = row[0];
   var imageName = row[1] || '';
+  var aiCell = (row[2] || '').toString().trim().toLowerCase();
+  var ai_generated = aiCell !== 'no';  // blank / "yes" / anything else => AI-generated
   sheet.deleteRow(2);
 
-  if (!post) return { post: null, image: null };
+  if (!post) return { post: null, image: null, ai_generated: true };
 
-  // If column B has a filename, find that specific file in the Drive folder
-  var imageUrl = null;
+  // Resolve the linked media file (image or video, by extension). Videos are
+  // only served when explicitly named in column B — the random fallback below
+  // stays image-only so a stray reel is never posted as a random image.
+  // Subfolders are searched too.
+  var mediaUrl = null;
   if (imageName) {
-    imageUrl = getImageByName(imageName);
+    mediaUrl = getFileUrlByName(imageName);
+  }
+  if (mediaUrl && isVideoName(imageName)) {
+    return { post: post, video: mediaUrl, image: null, ai_generated: ai_generated };
   }
   // Fallback to random image if no filename or file not found
-  if (!imageUrl) {
-    imageUrl = getRandomImage();
+  if (!mediaUrl) {
+    mediaUrl = getRandomImage();
   }
 
-  return { post: post, image: imageUrl };
+  return { post: post, image: mediaUrl, video: null, ai_generated: ai_generated };
 }
 
 // ── Image helpers ────────────────────────────────────────────────────────────
 
-function getImageByName(filename) {
+function getFileUrlByName(filename) {
   if (!FOLDER_ID || !filename) return null;
   try {
     var folder = DriveApp.getFolderById(FOLDER_ID);
     var files = folder.getFilesByName(filename);
     if (files.hasNext()) {
-      var file = files.next();
-      return 'https://drive.google.com/uc?export=download&id=' + file.getId();
+      return driveDownloadUrl(files.next());
     }
     // Also search subfolders
     var subfolders = folder.getFolders();
@@ -122,8 +154,7 @@ function getImageByName(filename) {
       var sub = subfolders.next();
       var subFiles = sub.getFilesByName(filename);
       if (subFiles.hasNext()) {
-        var f = subFiles.next();
-        return 'https://drive.google.com/uc?export=download&id=' + f.getId();
+        return driveDownloadUrl(subFiles.next());
       }
     }
     return null; // file not found — caller falls back to random
@@ -147,14 +178,14 @@ function getRandomImage() {
       : root;
 
     var files = sourceFolder.getFiles();
-    var fileIds = [];
+    var imageFiles = [];
     while (files.hasNext()) {
-      fileIds.push(files.next().getId());
+      var f = files.next();
+      if (isImageName(f.getName())) imageFiles.push(f);
     }
-    if (fileIds.length === 0) return null;
+    if (imageFiles.length === 0) return null;
 
-    var fileId = fileIds[Math.floor(Math.random() * fileIds.length)];
-    return 'https://drive.google.com/uc?export=download&id=' + fileId;
+    return driveDownloadUrl(imageFiles[Math.floor(Math.random() * imageFiles.length)]);
   } catch (e) {
     return null;
   }

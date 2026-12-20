@@ -32,7 +32,7 @@ A tenant's YAML determines which mode `bot.py` uses at each scheduled slot — c
 
 2. **Topic rotation** (`post_prompt` + `post_topics` set, no `post_plan`) — AI generates the caption from a topic that rotates daily (day-of-year based) through `post_topics`, so a tenant with fewer schedule slots than topics still avoids repeats. Text-only. Used by `mother-baby`.
 
-3. **Sheet queue** (`google_script_url_env` set, no `post_prompt`) — pulls a pre-written post + random image from a Google Sheet content queue via Apps Script (`apps_script.js`). Default/original mode.
+3. **Sheet queue** (`google_script_url_env` set, no `post_prompt`) — pulls a pre-written post + linked media (image **or** video reel) from a Google Sheet content queue via Apps Script (`apps_script.js`). Column B holds the media filename; a `.mp4`/`.mov` is posted as a video (FB video / IG Reel / Threads video), an image as a photo. Default/original mode.
 
 ## Architecture
 ```

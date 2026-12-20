@@ -11,14 +11,37 @@ google_script_url_env: PRIMESEEDBD_GOOGLE_SCRIPT_URL
 instagram_enabled: true
 instagram_user_id_env: PRIMESEEDBD_INSTAGRAM_USER_ID
 
+# Cross-post to Threads (graph.threads.com). Uses a SEPARATE Threads access
+# token — NOT the FB page token. Requires `threads_basic` + `threads_content_publish`
+# permissions + App Review for advanced access (before approval: Threads testers only).
+# DONE: PRIMESEEDBD_THREADS_USER_ID + PRIMESEEDBD_THREADS_ACCESS_TOKEN set in .env.
+# Long-lived (60-day) token — expires ~mid-Feb 2027; refresh via
+# `python threads_oauth.py refresh` before then, and update the Render dashboard
+# env vars too. Production (non-tester) use still needs App Review for
+# `threads_content_publish` advanced access.
+threads_enabled: true
+threads_user_id_env: PRIMESEEDBD_THREADS_USER_ID
+threads_access_token_env: PRIMESEEDBD_THREADS_ACCESS_TOKEN
+
+# Cross-post to YouTube (YouTube Data API v3). Uses a one-time OAuth refresh
+# token obtained locally via `python youtube_oauth.py authorize` (sign in as
+# primeseedbd.official@gmail.com, a Test User on the unverified OAuth consent
+# screen). The deployed bot refreshes 1-hour access tokens from the refresh
+# token automatically — no browser needed in production.
+# DONE: PRIMESEEDBD_YOUTUBE_CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN set in .env.
+youtube_enabled: true
+youtube_client_id_env: PRIMESEEDBD_YOUTUBE_CLIENT_ID
+youtube_client_secret_env: PRIMESEEDBD_YOUTUBE_CLIENT_SECRET
+youtube_refresh_token_env: PRIMESEEDBD_YOUTUBE_REFRESH_TOKEN
+
 # TODO: replace with real contact number
-contact_number: "01XXX-XXXXXX"
+contact_number: "01720602400"
 email: abdurrahmanrussel777@gmail.com
 # TODO: replace with real location
 location: "TODO: shop/warehouse address"
 website: https://primeseedbd.com
 # TODO: replace with real payment number (bKash/Nagad/Rocket)
-payment: "01XXX-XXXXXX — bKash/Nagad/Rocket (send money only)"
+payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 
 # Daily auto-post schedule (Bangladesh time, UTC+6) — 1 post/day
 auto_posts:
@@ -51,14 +74,14 @@ list_keywords:
 base_prompt: |
   তুমি Prime Seed BD-এর কাস্টমার সার্ভিস। আমরা মানসম্মত বীজ বিক্রি করি।
 
-  যোগাযোগ: 01XXX-XXXXXX (WhatsApp/কল)
+  যোগাযোগ: 01720602400 (WhatsApp/কল)
   ওয়েবসাইট: https://primeseedbd.com
 
   নিয়ম:
   - সবসময় বাংলায় উত্তর দাও।
   - উত্তর সংক্ষিপ্ত রাখো (২-৩ লাইন)।
   - দাম বা স্টক নিজে থেকে বানিও না।
-  - সমস্যা বা জোরাজুরি হলে বলো: "সরাসরি কল করুন: 01XXX-XXXXXX"
+  - সমস্যা বা জোরাজুরি হলে বলো: "সরাসরি কল করুন: 01720602400"
   - AI বা বট পরিচয় দেবে না। কোনো markdown ব্যবহার করবে না।
 
 comment_prompt: |
@@ -72,5 +95,5 @@ comment_prompt: |
 
 comment_suffix: ""
 comment_fallback: "ধন্যবাদ! 🌱 বিস্তারিত জানতে ইনবক্সে মেসেজ করুন।"
-inbox_fallback: "আপনার বার্তার জন্য ধন্যবাদ! 🌱 আমরা শীঘ্রই উত্তর দেব। যোগাযোগ: 01XXX-XXXXXX"
+inbox_fallback: "আপনার বার্তার জন্য ধন্যবাদ! 🌱 আমরা শীঘ্রই উত্তর দেব। যোগাযোগ: 01720602400"
 voice_message_reply: "ভয়েস মেসেজ পড়তে পারি না। দয়া করে টেক্সটে লিখুন। 🙏"

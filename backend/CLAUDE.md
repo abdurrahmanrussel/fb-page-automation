@@ -12,6 +12,16 @@ For every tenant the bot:
 
 No webhooks needed — pure polling every 15 seconds per tenant.
 
+## Cross-Posting (Instagram + Threads)
+In addition to the FB page post, each scheduled auto-post can optionally be
+cross-posted to **Instagram** and **Threads**. Both are off by default and
+toggled per tenant in the YAML:
+
+| Platform | Toggle | Token | Notes |
+|---|---|---|---|
+| Instagram | `instagram_enabled` | reuses the FB `page_access_token` (IG Business Account must be linked to the page) | Requires an image — IG has no text-only posts, so text-only scheduled posts are skipped on IG. |
+| Threads | `threads_enabled` | **separate** Threads access token (`threads_access_token_env`) + Threads user ID (`threads_user_id_env`) | `graph.threads.com/v1.0`. Two-step container→publish flow. Text capped at 500 chars (truncated automatically). Supports text-only and image-with-caption posts. Needs `threads_basic` + `threads_content_publish` permissions + App Review for advanced access (before approval, can only post for Threads testers). |
+
 ## External Resources (reference links)
 
 | What | Link | Used by |

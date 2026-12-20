@@ -56,6 +56,21 @@ class Tenant:
     instagram_enabled: bool = False
     instagram_user_id: str = ""
 
+    # Threads cross-posting (optional). Uses a SEPARATE Threads access token
+    # (graph.threads.com), unlike Instagram which reuses the FB page token.
+    threads_enabled: bool = False
+    threads_user_id: str = ""
+    threads_access_token: str = ""
+
+    # YouTube cross-posting (optional). Uses the YouTube Data API v3 with a
+    # one-time OAuth refresh token (obtained locally via youtube_oauth.py). The
+    # google-auth library refreshes the 1-hour access tokens from that refresh
+    # token automatically — no browser is ever needed in production.
+    youtube_enabled: bool = False
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_refresh_token: str = ""
+
     # Google Sheets content queue
     google_script_url: str = ""
     # Live operator pricing sheet (public CSV export, no auth) — injected as
@@ -133,6 +148,13 @@ class Tenant:
             google_script_url=_env(data.get("google_script_url_env")),
             instagram_enabled=data.get("instagram_enabled", False),
             instagram_user_id=_env(data.get("instagram_user_id_env")),
+            threads_enabled=data.get("threads_enabled", False),
+            threads_user_id=_env(data.get("threads_user_id_env")),
+            threads_access_token=_env(data.get("threads_access_token_env")),
+            youtube_enabled=data.get("youtube_enabled", False),
+            youtube_client_id=_env(data.get("youtube_client_id_env")),
+            youtube_client_secret=_env(data.get("youtube_client_secret_env")),
+            youtube_refresh_token=_env(data.get("youtube_refresh_token_env")),
             pricing_sheet_url=data.get("pricing_sheet_url", ""),
             contact_number=data.get("contact_number", ""),
             email=data.get("email", ""),

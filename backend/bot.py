@@ -10,11 +10,19 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 
 import requests
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
 
 import memory
 from ai_engine import TenantAI
@@ -26,6 +34,8 @@ memory.init_db()
 logger = logging.getLogger(__name__)
 
 GRAPH = "https://graph.facebook.com/v25.0"
+THREADS = "https://graph.threads.com/v1.0"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 POLL_INTERVAL = 5  # seconds
 BD_TZ = timedelta(hours=6)  # Bangladesh = UTC+6
 
@@ -82,6 +92,11 @@ class TenantBot:
 
         # Instagram user ID cache (resolved from FB page on first use)
         self._ig_user_id: str = ""
+
+        # YouTube OAuth credentials cache. Built lazily from the stored refresh
+        # token (access tokens live ~1 hour and are refreshed automatically by
+        # the google-auth library).
+        self._yt_creds: Credentials | None = None
 
     # ── Logging helpers ────────────────────────────────────────────────────────
 
@@ -355,8 +370,10 @@ class TenantBot:
 
     # ── Scheduled daily posts ──────────────────────────────────────────────────
 
-    def _post_to_page(self, message: str, image_url: str = None):
-        if image_url:
+    def _post_to_page(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True):
+        if video_url:
+            return self._post_fb_video(message, video_url, ai_generated)
+        elif image_url:
             resp = requests.post(
                 f"{GRAPH}/{self.t.page_id}/photos",
                 data={"url": image_url, "message": message, "access_token": self.t.page_access_token},
@@ -373,6 +390,142 @@ class TenantBot:
         else:
             self._log("error", "Auto-post failed: %s", resp.text)
         return resp.ok
+
+    def _poll_fb_video(self, video_id: str, label: str, max_wait: int = 300, interval: int = 10) -> bool:
+        """Poll a Facebook video object until async processing finishes.
+
+        Facebook populates the `source` field (raw playable URL) and/or reports
+        processing_progress=100 once the uploaded video is transcoded and ready
+        to publish. Returns True once ready, False on error or timeout.
+        """
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            try:
+                resp = requests.get(
+                    f"{GRAPH}/{video_id}",
+                    params={"fields": "status,source", "access_token": self.t.page_access_token},
+                    timeout=15,
+                )
+                if resp.ok:
+                    body = resp.json()
+                    if body.get("source"):
+                        return True
+                    st = body.get("status") or {}
+                    progress = st.get("processing_progress", 0) or 0
+                    phase = (st.get("processing_phase") or "").lower()
+                    state = (st.get("video_state") or "").lower()
+                    if progress >= 100 or phase in ("completed", "complete", "done") or state in ("ready", "published"):
+                        return True
+                    if state == "error":
+                        self._log("error", "%s processing error: %s", label, st)
+                        return False
+            except Exception as e:
+                self._log("warning", "%s status poll error: %s", label, e)
+            time.sleep(interval)
+        self._log("error", "%s processing timed out after %ss.", label, max_wait)
+        return False
+
+    def _post_fb_video(self, message: str, video_url: str, ai_generated: bool) -> bool:
+        """Publish a video to the Facebook Page.
+
+        Preferred path is the Reels edge (`/{page-id}/video_reels`) because it is
+        the only Page video edge that supports the `is_ai_generated` AI-disclosure
+        flag. Reels are short (<=90s on most Pages); if the Reels upload or
+        publish step fails — e.g. the video is too long — we fall back to the
+        long-form `/{page-id}/videos` edge, which has no AI flag but accepts
+        longer videos. Returns True if the video was published on either edge.
+        """
+        # ── Try Reels edge first (supports is_ai_generated) ───────────────────
+        try:
+            draft = {
+                "video_state": "DRAFT",
+                "file_url": video_url,
+                "description": message,
+                "access_token": self.t.page_access_token,
+            }
+            if ai_generated:
+                draft["is_ai_generated"] = "true"
+            resp = requests.post(f"{GRAPH}/{self.t.page_id}/video_reels", data=draft, timeout=60)
+            if resp.ok:
+                body = resp.json()
+                video_id = body.get("video_id") or body.get("id")
+                if video_id and self._poll_fb_video(str(video_id), "FB reel"):
+                    pub = {
+                        "video_state": "PUBLISHED",
+                        "video_id": video_id,
+                        "access_token": self.t.page_access_token,
+                    }
+                    if ai_generated:
+                        pub["is_ai_generated"] = "true"
+                    presp = requests.post(f"{GRAPH}/{self.t.page_id}/video_reels", data=pub, timeout=30)
+                    if presp.ok:
+                        self._log("info", "FB Reel published. ID: %s", presp.json().get("post_id", video_id))
+                        return True
+                    self._log("warning", "FB Reel publish failed: %s", presp.text)
+                else:
+                    self._log("warning", "FB Reel draft created but processing did not complete.")
+            else:
+                self._log("warning", "FB Reel draft creation failed: %s", resp.text)
+        except Exception as e:
+            self._log("warning", "FB Reel upload error: %s", e)
+
+        # ── Fallback: long-form videos edge (no AI flag) ───────────────────────
+        self._log("info", "FB: falling back to long-form /videos edge (no AI flag).")
+        try:
+            resp = requests.post(
+                f"{GRAPH}/{self.t.page_id}/videos",
+                data={
+                    "file_url": video_url,
+                    "description": message,
+                    "access_token": self.t.page_access_token,
+                },
+                timeout=60,
+            )
+            if resp.ok:
+                self._log("info", "FB long-form video published. ID: %s", resp.json().get("id", resp.json().get("post_id")))
+                return True
+            self._log("error", "FB long-form video failed: %s", resp.text)
+        except Exception as e:
+            self._log("error", "FB long-form video error: %s", e)
+        return False
+
+    def _poll_container(
+        self,
+        container_id: str,
+        base_url: str,
+        token: str,
+        status_field: str,
+        label: str,
+        max_wait: int = 300,
+        interval: int = 10,
+    ) -> bool:
+        """Wait for an async media container (IG Reel / Threads video) to finish
+        processing before publishing. Returns True once status == FINISHED.
+
+        `status_field` is `status_code` for Instagram and `status` for Threads.
+        """
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            try:
+                resp = requests.get(
+                    f"{base_url}/{container_id}",
+                    params={"fields": status_field, "access_token": token},
+                    timeout=15,
+                )
+                if resp.ok:
+                    body = resp.json()
+                    status = body.get(status_field, "")
+                    if status == "FINISHED":
+                        return True
+                    if status in ("ERROR", "EXPIRED"):
+                        self._log("error", "%s processing %s: %s", label, status, body.get("error_message", ""))
+                        return False
+                    # IN_PROGRESS (or PUBLISHED before ready) → keep polling
+            except Exception as e:
+                self._log("warning", "%s status poll error: %s", label, e)
+            time.sleep(interval)
+        self._log("error", "%s processing timed out after %ss.", label, max_wait)
+        return False
 
     def _get_instagram_user_id(self) -> str:
         """Resolve the Instagram Business Account ID linked to this FB page.
@@ -400,10 +553,11 @@ class TenantBot:
             self._log("error", "Failed to resolve Instagram user ID: %s", e)
         return ""
 
-    def _post_to_instagram(self, message: str, image_url: str):
-        """Cross-post to Instagram. Requires an image (IG has no text-only posts)."""
-        if not image_url:
-            self._log("info", "Skipping Instagram — no image for this post.")
+    def _post_to_instagram(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True):
+        """Cross-post to Instagram. Requires media (IG has no text-only posts):
+        an image becomes a single-image post, a video becomes a Reel."""
+        if not image_url and not video_url:
+            self._log("info", "Skipping Instagram — no media for this post.")
             return False
 
         ig_user_id = self.t.instagram_user_id or self._get_instagram_user_id()
@@ -411,16 +565,20 @@ class TenantBot:
             self._log("warning", "Skipping Instagram — no IG Business Account found.")
             return False
 
-        # Step 1: Create media container
+        # Step 1: Create media container (REELS for video, image_url otherwise)
         try:
+            data = {"caption": message, "access_token": self.t.page_access_token}
+            if ai_generated:
+                data["is_ai_generated"] = "true"
+            if video_url:
+                data["media_type"] = "REELS"
+                data["video_url"] = video_url
+            else:
+                data["image_url"] = image_url
             resp = requests.post(
                 f"{GRAPH}/{ig_user_id}/media",
-                data={
-                    "image_url": image_url,
-                    "caption": message,
-                    "access_token": self.t.page_access_token,
-                },
-                timeout=15,
+                data=data,
+                timeout=60,
             )
             if not resp.ok:
                 self._log("error", "IG media creation failed: %s", resp.text)
@@ -433,7 +591,12 @@ class TenantBot:
             self._log("error", "IG media creation error: %s", e)
             return False
 
-        # Step 2: Publish the media container
+        # Step 2 (video only): Reels are processed async — wait for FINISHED
+        if video_url:
+            if not self._poll_container(container_id, GRAPH, self.t.page_access_token, "status_code", "IG reel"):
+                return False
+
+        # Step 3: Publish the media container
         try:
             resp = requests.post(
                 f"{GRAPH}/{ig_user_id}/media_publish",
@@ -453,49 +616,266 @@ class TenantBot:
             self._log("error", "IG publish error: %s", e)
             return False
 
+    # ── Threads cross-posting ──────────────────────────────────────────────────
+
+    def _post_to_threads(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True):
+        """Cross-post to Threads (graph.threads.com).
+
+        Two-step publish (mirrors Instagram's container→publish flow):
+          1. POST /{threads_user_id}/threads  → create a media container
+             (TEXT / IMAGE / VIDEO)
+          2. POST /{threads_user_id}/threads_publish?creation_id=... → publish
+
+        Video containers are processed async, so the container's `status` is
+        polled until FINISHED before publishing. Text posts are capped at 500
+        chars by the API, so the caption is truncated before sending. A single
+        IMAGE/VIDEO post may carry the text as an optional caption (no carousel
+        needed). Requires a separate Threads access token (not the FB page
+        token) + App Review for `threads_content_publish`.
+        """
+        token = self.t.threads_access_token
+        uid = self.t.threads_user_id
+        if not token or not uid:
+            self._log("warning", "Skipping Threads — no threads user ID / access token configured.")
+            return False
+
+        # Threads caps text at 500 chars (emojis counted as UTF-8 bytes).
+        text = (message or "")[:500]
+
+        # Step 1: create media container
+        try:
+            data = {"access_token": token}
+            if ai_generated:
+                data["is_made_with_ai"] = "true"
+            if video_url:
+                data["media_type"] = "VIDEO"
+                data["video_url"] = video_url
+                if text:
+                    data["text"] = text
+            elif image_url:
+                data["media_type"] = "IMAGE"
+                data["image_url"] = image_url
+                if text:
+                    data["text"] = text
+            else:
+                data["media_type"] = "TEXT"
+                data["text"] = text
+            resp = requests.post(f"{THREADS}/{uid}/threads", data=data, timeout=60)
+            if not resp.ok:
+                self._log("error", "Threads media creation failed: %s", resp.text)
+                return False
+            container_id = resp.json().get("id", "")
+            if not container_id:
+                self._log("error", "Threads media creation returned no container ID.")
+                return False
+        except Exception as e:
+            self._log("error", "Threads media creation error: %s", e)
+            return False
+
+        # Step 2 (video only): wait for async video processing to finish
+        if video_url:
+            if not self._poll_container(container_id, THREADS, token, "status", "Threads video"):
+                return False
+
+        # Step 3: publish the media container
+        try:
+            resp = requests.post(
+                f"{THREADS}/{uid}/threads_publish",
+                data={"creation_id": container_id, "access_token": token},
+                timeout=15,
+            )
+            if resp.ok:
+                self._log("info", "Threads post published. ID: %s", resp.json().get("id", ""))
+                return True
+            self._log("error", "Threads publish failed: %s", resp.text)
+            return False
+        except Exception as e:
+            self._log("error", "Threads publish error: %s", e)
+            return False
+
+    # ── YouTube cross-posting ───────────────────────────────────────────────────
+
+    def _youtube_service(self):
+        """Return an authenticated YouTube Data API v3 service, or None when
+        YouTube credentials aren't configured.
+
+        A `google.oauth2.credentials.Credentials` object is built once from the
+        tenant's stored refresh token (env-var resolved in `Tenant`) and cached.
+        The google-auth library refreshes the 1-hour access tokens from that
+        refresh token automatically — no browser is ever needed in production.
+        """
+        if not (self.t.youtube_client_id and self.t.youtube_client_secret
+                and self.t.youtube_refresh_token):
+            return None
+        if self._yt_creds is None:
+            self._yt_creds = Credentials(
+                token=None,
+                refresh_token=self.t.youtube_refresh_token,
+                token_uri=GOOGLE_TOKEN_URL,
+                client_id=self.t.youtube_client_id,
+                client_secret=self.t.youtube_client_secret,
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            )
+        if not self._yt_creds.valid:
+            try:
+                self._yt_creds.refresh(GoogleAuthRequest())
+            except Exception as e:
+                self._log("error", "YouTube token refresh error: %s", e)
+                return None
+        return build("youtube", "v3", credentials=self._yt_creds,
+                     cache_discovery=False)
+
+    def _post_to_youtube(self, message: str, video_url: str = None, ai_generated: bool = True):
+        """Cross-post a video to YouTube (YouTube Data API v3).
+
+        Unlike FB/IG/Threads (which fetch a public file_url themselves), YouTube
+        requires the actual video bytes to be uploaded, so the Drive file is
+        downloaded first then uploaded via a chunked resumable upload. The
+        official googleapiclient handles 8 MB chunks and automatic retries
+        (mirrors the standalone `upload_to_youtube.py` helper). Images and
+        text-only posts are skipped — YouTube has no image post type. The caption
+        becomes the video description and its first line the title (capped at
+        100 chars). Videos are published as public.
+
+        Requires Google OAuth credentials (client id/secret + a one-time refresh
+        token obtained via `youtube_oauth.py`). The `youtube.upload` scope is
+        sensitive — until the app passes Google's verification, the authorizing
+        Google account must be listed as a Test User in the Cloud Console.
+        """
+        if not video_url:
+            self._log("info", "Skipping YouTube — no video for this post.")
+            return False
+
+        youtube = self._youtube_service()
+        if youtube is None:
+            self._log("warning", "Skipping YouTube — missing OAuth credentials.")
+            return False
+
+        # Derive title (max 100 chars) + description from the caption.
+        caption = (message or "").strip() or "Prime Seed BD"
+        title = caption.split("\n")[0][:100]
+        description = caption
+
+        tmp_path = None
+        try:
+            # Step 1: download the video from Drive to a temp file.
+            resp = requests.get(video_url, stream=True, timeout=60)
+            if not resp.ok:
+                self._log("error", "YouTube: video download failed (%s): %s",
+                          resp.status_code, resp.text[:200])
+                return False
+            fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+            os.close(fd)
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        f.write(chunk)
+            size = os.path.getsize(tmp_path)
+            if not size:
+                self._log("error", "YouTube: downloaded video is empty.")
+                return False
+            self._log("info", "YouTube: downloaded %.1f MB from Drive.", size / 1e6)
+
+            # Step 2: chunked resumable upload via the official client.
+            body = {
+                "snippet": {
+                    "title": title,
+                    "description": description,
+                    "categoryId": "22",  # People & Blogs
+                },
+                "status": {
+                    "privacyStatus": "public",
+                    "selfDeclaredMadeForKids": False,
+                    "containsSyntheticMedia": ai_generated,
+                },
+            }
+            media = MediaFileUpload(tmp_path, chunksize=8 * 1024 * 1024,
+                                    resumable=True)
+            request = youtube.videos().insert(part="snippet,status",
+                                               body=body, media_body=media)
+            response = None
+            while response is None:
+                status, response = request.next_chunk()
+                if status:
+                    self._log("info", "YouTube uploading... %d%%",
+                              int(status.progress() * 100))
+            vid = response.get("id", "")
+            self._log("info", "YouTube video published. ID: %s", vid)
+            return True
+        except HttpError as e:
+            self._log("error", "YouTube API error: %s", e)
+            return False
+        except Exception as e:
+            self._log("error", "YouTube upload error: %s", e)
+            return False
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
     def _get_next_post(self):
-        """Fetch next queued post from the tenant's Google Sheet queue."""
+        """Fetch next queued post from the tenant's Google Sheet queue.
+
+        Returns (post, image_url, video_url, ai_generated). The Apps Script
+        inspects the media filename in column B and returns `image` for image
+        files or `video` for video files (e.g. a generated .mp4 reel uploaded
+        to the Drive folder); exactly one of the two is set. `ai_generated`
+        comes from the sheet's "AI_Made?" column (column C): it defaults
+        to True (yes) when blank and is False only when the cell is "no".
+        """
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
-            return None, None
+            return None, None, None, True
         try:
             resp = requests.get(self.t.google_script_url, timeout=20)
             resp.raise_for_status()
             data = resp.json()
             post = data.get("post") or None
-            image = _fix_image_url(data.get("image") or "")
+            image = _fix_image_url(data.get("image") or "") or None
+            video = _fix_image_url(data.get("video") or "") or None
+            # AI_Made? column — default to True (yes) unless explicitly "no".
+            ai_raw = data.get("ai_generated")
+            if ai_raw is None:
+                ai_generated = True
+            elif isinstance(ai_raw, bool):
+                ai_generated = ai_raw
+            else:
+                ai_generated = str(ai_raw).strip().lower() != "no"
             if post:
-                self._log("info", "Got post from sheet: %.60s...", post)
+                kind = "video" if video else ("image" if image else "text")
+                self._log("info", "Got post from sheet (%s, ai=%s): %.60s...", kind, ai_generated, post)
             else:
                 self._log("info", "Sheet empty — no post to publish.")
-            return post, image
+            return post, image, video, ai_generated
         except Exception as e:
             self._log("error", "Sheet fetch failed: %s", e)
-            return None, None
+            return None, None, None, True
 
     def _get_next_ai_post(self):
         """Fetch a random Drive topic+image, then AI-generate the caption from the topic name."""
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
-            return None, None
+            return None, None, None
         try:
             resp = requests.get(self.t.google_script_url, timeout=20)
             resp.raise_for_status()
             data = resp.json()
             topic = data.get("topic") or None
-            image = _fix_image_url(data.get("image") or "")
+            image = _fix_image_url(data.get("image") or "") or None
             if not topic:
                 self._log("info", "No topic/image available from Drive — skipping.")
-                return None, None
+                return None, None, None
             caption = self.ai.generate_post_from_topic(topic)
             if not caption:
                 self._log("error", "AI returned empty caption for topic '%s'", topic)
-                return None, None
+                return None, None, None
             self._log("info", "Generated post for topic '%s': %.60s...", topic, caption)
-            return caption, image
+            return caption, image, None
         except Exception as e:
             self._log("error", "Drive topic fetch failed: %s", e)
-            return None, None
+            return None, None, None
 
     def _get_topic_post(self, post_time: str):
         """AI-generate a caption for a rotating topic. No script/queue needed.
@@ -506,7 +886,7 @@ class TenantBot:
         """
         if not self.t.post_topics:
             self._log("error", "No post_topics configured for slot %s", post_time)
-            return None, None
+            return None, None, None
         try:
             slot_idx = self.t.auto_posts.index(post_time)
         except ValueError:
@@ -516,9 +896,9 @@ class TenantBot:
         caption = self.ai.generate_post_from_topic(topic)
         if not caption:
             self._log("error", "AI returned empty caption for topic '%s'", topic)
-            return None, None
+            return None, None, None
         self._log("info", "Generated post for topic '%s': %.60s...", topic, caption)
-        return caption, None
+        return caption, None, None
 
     def _get_planned_post(self, post_time: str):
         """AI post from a fixed per-slot plan (operator hook+static list, or emotional). No script/queue needed."""
@@ -527,58 +907,58 @@ class TenantBot:
             plan = self.t.post_plan[idx]
         except (ValueError, IndexError):
             self._log("error", "No post_plan entry for slot %s", post_time)
-            return None, None
+            return None, None, None
         kind = plan.get("kind")
         topic = plan.get("topic", "")
         if kind == "emotional":
             caption = self.ai.generate_emotional_post(topic)
             if not caption:
                 self._log("error", "AI returned empty emotional post for slot %s", post_time)
-                return None, None
-            return caption, None
+                return None, None, None
+            return caption, None, None
         if kind == "story":
             caption = self.ai.generate_story_post(topic)
             if not caption:
                 self._log("error", "AI returned empty story post for slot %s", post_time)
-                return None, None
-            return caption, None
+                return None, None, None
+            return caption, None, None
         if kind == "viral":
             caption = self.ai.generate_viral_post(topic)
             if not caption:
                 self._log("error", "AI returned empty viral post for slot %s", post_time)
-                return None, None
-            return caption, None
+                return None, None, None
+            return caption, None, None
         if kind == "full_list":
             operators = plan.get("operators") or ([plan["operator"]] if plan.get("operator") else [])
             if not operators:
                 self._log("error", "full_list slot has no operator(s) configured for %s", post_time)
-                return None, None
+                return None, None, None
             day_of_year = datetime.now(timezone.utc).timetuple().tm_yday
             operator = operators[day_of_year % len(operators)]
             if not self.t.pricing_sheet_url:
                 self._log("error", "full_list slot but no pricing_sheet_url set for %s", post_time)
-                return None, None
+                return None, None, None
             data = fetch_pricing(self.t.pricing_sheet_url)
             raw = data.get(operator, "")
             if not raw:
                 self._log("error", "No live pricing data for operator '%s' at slot %s", operator, post_time)
-                return None, None
+                return None, None, None
             body = self.ai.generate_full_list_post(operator, raw)
             if not body:
                 self._log("error", "AI returned empty full-list post for %s at slot %s", operator, post_time)
-                return None, None
+                return None, None, None
             now_bd = datetime.now(timezone.utc) + BD_TZ
             label = _OPERATOR_LABELS.get(operator, operator)
             header = f"📅 {_bangla_date(now_bd)} — আজকের {label} সব অফার দেখুন একটা লিস্টে! 👇\n\n"
-            return header + body, None
+            return header + body, None, None
         hook = self.ai.generate_post_from_topic(topic)
         if not hook:
             self._log("error", "AI returned empty hook for topic '%s'", topic)
-            return None, None
+            return None, None, None
         static = plan.get("static", "")
         text = f"{hook}\n\n{static}" if static else hook
         self._log("info", "Generated planned post (%s/%s): %.60s...", kind, topic, text)
-        return text, None
+        return text, None, None
 
     def check_scheduled_post(self):
         now = datetime.now(timezone.utc) + BD_TZ
@@ -602,19 +982,33 @@ class TenantBot:
             self._posted_today.add(post_time)
 
             if self.t.post_plan:
-                post_text, image_url = self._get_planned_post(post_time)
+                post_text, image_url, video_url = self._get_planned_post(post_time)
+                ai_generated = True  # bot-authored captions are AI-generated
             elif self.t.post_prompt and self.t.post_topics:
-                post_text, image_url = self._get_topic_post(post_time)
+                post_text, image_url, video_url = self._get_topic_post(post_time)
+                ai_generated = True  # bot-authored captions are AI-generated
             elif self.t.post_prompt:
-                post_text, image_url = self._get_next_ai_post()
+                post_text, image_url, video_url = self._get_next_ai_post()
+                ai_generated = True  # bot-authored captions are AI-generated
             else:
-                post_text, image_url = self._get_next_post()
+                post_text, image_url, video_url, ai_generated = self._get_next_post()
             if not post_text:
                 self._log("info", "No post available for %s — skipping.", post_time)
                 continue
-            self._post_to_page(post_text, image_url)
+            self._post_to_page(post_text, image_url, video_url, ai_generated)
             if self.t.instagram_enabled:
-                self._post_to_instagram(post_text, image_url)
+                self._post_to_instagram(post_text, image_url, video_url, ai_generated)
+            if self.t.threads_enabled:
+                self._post_to_threads(post_text, image_url, video_url, ai_generated)
+            if self.t.youtube_enabled:
+                # YouTube's chunked resumable upload can take minutes for large
+                # videos; run it in a background daemon thread so it never
+                # blocks the 5s comment/inbox poll loop.
+                threading.Thread(
+                    target=self._post_to_youtube,
+                    args=(post_text, video_url, ai_generated),
+                    daemon=True,
+                ).start()
             self._log("info", "Auto-post done at %s.", post_time)
 
     # ── Main loop ──────────────────────────────────────────────────────────────

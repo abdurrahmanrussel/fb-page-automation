@@ -27,6 +27,9 @@ backend/data/
 .env.*
 .env.local
 .env.*.local
+# OAuth client secrets (one-time local Google/YouTube OAuth flow — never commit)
+client_secret*.json
+*_client_secret*.json
 
 # ── Editor / OS ──────────────────────────────────────
 .DS_Store
