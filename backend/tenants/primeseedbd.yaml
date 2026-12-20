@@ -45,7 +45,13 @@ payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 
 # Daily auto-post schedule (Bangladesh time, UTC+6) — 1 post/day
 auto_posts:
-  - "10:00"
+  - "14:00"
+  - "15:00"
+  - "16:00"
+  - "17:00"
+  - "18:00"
+  - "19:00"
+  - "20:00"
 
 ai:
   model: openai/gpt-oss-120b
