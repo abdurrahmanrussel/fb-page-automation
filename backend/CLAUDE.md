@@ -255,6 +255,8 @@ serves it at `https://prime-seed-bd-daily.onrender.com/video/morning_YYYY-MM-DD.
   never posted late. Media = the https link as-is, or a file in Drive subfolder
   "Daily Morning". Also trashes "Daily Morning" files older than 14 days.
 - `action=morning_done&name=` (`ackMorningPost`), `action=list&queue=morning`.
+- `action=clips` (`listClipTree`): read-only list of the video service's clip
+  library, only the fixed folder `CLIPS_FOLDER_ID` (brand Drive), cached 6 h.
 - `doPost` with `action=add` and no `file_b64` = queue-only (used by the video
   service). `doPost` with `queue`/`folder` fields for uploads also exists, but
   Drive **writes fail when the web app is called from outside** ("needs

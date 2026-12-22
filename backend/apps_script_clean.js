@@ -32,10 +32,17 @@
 //                                        are trashed
 //   GET  ?action=morning_done&name=<file>    -> remove that row once posted
 //   GET  ?action=list&queue=morning          -> list the Morning tab
+//   GET  ?action=clips                       -> {tree: {"common/birds": [{id,name}], ...}}
+//                                        video files of the clip library
+//                                        (CLIPS_FOLDER_ID), cached 6 h
 // The normal queue is always the FIRST tab; keep "Morning" after it.
 
 var FOLDER_ID = '1EoF0dEYPL6prxpLMW6bB5SCY_4-0Mtvs';
 var MORNING_TAB = 'Morning';
+// B-roll library of the morning video (brand Drive, shared "anyone with link"
+// as viewer). action=clips lists only this folder — no folder id is taken
+// from the request.
+var CLIPS_FOLDER_ID = '1FROIHy_5kj74TyyZi1-aRK2qFbOXfK9s';
 var MORNING_KEEP_DAYS = 14;
 
 var IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
@@ -70,6 +77,8 @@ function doGet(e) {
     result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai);
   } else if (action === 'morning') {
     result = peekMorningPost();
+  } else if (action === 'clips') {
+    result = listClipTree();
   } else if (action === 'morning_done') {
     result = ackMorningPost(e.parameter.name);
   } else if (action === 'list') {
@@ -299,6 +308,36 @@ function getMorningFileUrl(name) {
   } catch (e) {
     return null;
   }
+}
+
+function listClipTree() {
+  var cache = CacheService.getScriptCache();
+  var hit = cache.get('clip_tree');
+  if (hit) return JSON.parse(hit);
+  var tree = {};
+  function walk(folder, rel, depth) {
+    var files = folder.getFiles();
+    while (files.hasNext()) {
+      var f = files.next();
+      if (isVideoName(f.getName())) {
+        (tree[rel] = tree[rel] || []).push({ id: f.getId(), name: f.getName() });
+      }
+    }
+    if (depth >= 3) return;
+    var subs = folder.getFolders();
+    while (subs.hasNext()) {
+      var sub = subs.next();
+      walk(sub, rel ? rel + '/' + sub.getName() : sub.getName(), depth + 1);
+    }
+  }
+  try {
+    walk(DriveApp.getFolderById(CLIPS_FOLDER_ID), '', 0);
+  } catch (e) {
+    return { tree: {}, error: String(e) };
+  }
+  var result = { tree: tree };
+  try { cache.put('clip_tree', JSON.stringify(result), 21600); } catch (e) {}
+  return result;
 }
 
 function trashOldMorningVideos() {
