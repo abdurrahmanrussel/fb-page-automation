@@ -220,3 +220,54 @@ Per-tenant schedule in BD time (UTC+6). Each slot fires once within a 10-min
 window after the scheduled time — if the bot wasn't running during that
 window (e.g. mid-deploy), that slot is silently skipped for the day, no
 catch-up. Content source depends on the tenant's auto-post mode (see above).
+
+## Morning Video (Prime Seed BD, 06:00 BD)
+Separate from the auto-post slots above. Only tenants with `morning_post:
+"HH:MM"` in their YAML use it (today: `primeseedbd`, `"06:00"`). Invalid or
+unquoted values are normalised or turn the slot off (`tenant._parse_hhmm`);
+they never break the poll loop.
+
+**Who makes the video:** the separate repo `prime-seed-bd-daily`
+(local `C:\Users\abdur\code\daily-calendar`, see its `CLAUDE.md`), hosted on
+the brand Render account (`primeseedbd.official@gmail.com`,
+https://prime-seed-bd-daily.onrender.com). At 05:00 BD it renders the reel,
+serves it at `https://prime-seed-bd-daily.onrender.com/video/morning_YYYY-MM-DD.mp4`
+(2 days) and POSTs to this tenant's Apps Script:
+`action=add, post=<caption>, image=<that link>, ai=yes, queue=morning`.
+
+**Flow (`bot.check_morning_post`, called each poll loop in its own try):**
+1. From `morning_post` until +240 min, every 300 s, start a background thread
+   (`_run_morning_post`) so comment/inbox polling never waits on uploads.
+2. `GET <script>?action=morning` → today's row from the Sheet tab "Morning"
+   (`{post, video, name, ai_generated}`), read only.
+3. `_publish_everywhere()` — the same FB/IG/Threads/YouTube/TikTok fan-out
+   the auto-post slots use (extracted from `check_scheduled_post`).
+4. `GET <script>?action=morning_done&name=<name>` deletes the row. If publish
+   raises, no ack → row stays → retried 5 min later. If only the ack fails,
+   the day is still marked done in memory, and the script drops the row the
+   next day.
+
+**Apps Script (`apps_script_clean.js`) additions:**
+- `getSheet(queue)`: `"morning"` → tab "Morning", created at the END so the
+  normal queue stays `getSheets()[0]`. Everything else unchanged.
+- `action=morning` (`peekMorningPost`): date taken from the file name/link
+  (`YYYY-MM-DD`, Asia/Dhaka). Rows of earlier days or with no date are deleted,
+  never posted late. Media = the https link as-is, or a file in Drive subfolder
+  "Daily Morning". Also trashes "Daily Morning" files older than 14 days.
+- `action=morning_done&name=` (`ackMorningPost`), `action=list&queue=morning`.
+- `doPost` with `action=add` and no `file_b64` = queue-only (used by the video
+  service). `doPost` with `queue`/`folder` fields for uploads also exists, but
+  Drive **writes fail when the web app is called from outside** ("needs
+  auth/drive", although the editor can write) — that is why the video service
+  hosts the MP4 itself. Reads work.
+
+**Deploying script changes:** paste into the Script editor, then Deploy →
+Manage deployments → the existing deployment (ID ends `…zBEk`, the URL in
+`PRIMESEEDBD_GOOGLE_SCRIPT_URL`) → edit → **New version**. Never create a new
+deployment for the bot; the URL must stay. Order matters: the script must
+support an action before the bot that calls it is deployed — the old script
+treated unknown actions as "pop next post" and would have emptied the queue.
+
+**Testing without posting:** `action=list&queue=morning`, `action=morning`,
+`action=morning_done&name=...` are safe. Never call the script with no
+`action` — that pops (deletes) the next afternoon post.
