@@ -16,6 +16,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
+import re
+
 import yaml
 from dotenv import load_dotenv
 
@@ -31,6 +33,22 @@ def _env(name: Optional[str]) -> str:
     if not name:
         return ""
     return os.getenv(name, "")
+
+
+def _parse_hhmm(value, source="") -> str:
+    """Return "HH:MM" or "" (off). Unquoted 06:00 in YAML arrives as the int
+    360 (sexagesimal), so accept that too; anything invalid is logged and
+    turned off instead of crashing the bot loop."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, int) and 0 <= value < 24 * 60:
+        return f"{value // 60:02d}:{value % 60:02d}"
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(value))
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+        return f"{int(m.group(1)):02d}:{m.group(2)}"
+    logging.getLogger(__name__).error(
+        "Invalid morning_post %r in %s — morning slot disabled.", value, source)
+    return ""
 
 
 @dataclass
@@ -94,6 +112,10 @@ class Tenant:
 
     # Schedule
     auto_posts: list = field(default_factory=list)
+    # Optional daily morning video slot ("HH:MM" BD time). Posts today's row
+    # from the Sheet's "Morning" tab (filled by the separate daily-calendar
+    # service). Empty = off. Independent of auto_posts and its queue.
+    morning_post: str = ""
     # If set, must be same length as auto_posts — pairs each slot with a fixed
     # topic; the AI generates the caption at post time, no queue/script needed.
     post_topics: list = field(default_factory=list)
@@ -173,6 +195,7 @@ class Tenant:
             website=data.get("website", ""),
             payment=data.get("payment", ""),
             auto_posts=list(data.get("auto_posts", [])),
+            morning_post=_parse_hhmm(data.get("morning_post"), data.get("slug", "")),
             post_topics=list(data.get("post_topics", [])),
             model=ai.get("model", "llama-3.3-70b-versatile"),
             comment_max_tokens=int(ai.get("comment_max_tokens", 100)),

@@ -50,6 +50,12 @@ website: https://primeseedbd.com
 payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 
 # Daily auto-post schedule (Bangladesh time, UTC+6) — 7 posts/day
+# Daily morning video (BD time). Made by the separate daily-calendar service,
+# which uploads it into the Drive subfolder "Daily Morning" and the Sheet's
+# "Morning" tab. Posted to every enabled platform; the afternoon queue below
+# is not touched.
+morning_post: "06:00"
+
 auto_posts:
   - "14:00"
   - "15:00"

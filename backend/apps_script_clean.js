@@ -17,8 +17,26 @@
 //     fields: file_b64=<base64 file bytes> (required), post=<caption> (optional),
 //             ai=<yes|no> (optional, default yes), name=<filename>, mime=<type>
 //     -> {status:'added'|'uploaded'|'error', name, id, url}
+//   POST action=add&post=...&image=<file or https link>&ai=..&queue=morning
+//                                         -> queue only, no upload
+//     Morning video (daily-calendar service) adds two optional fields:
+//       queue=morning          -> the row goes to the "Morning" tab, not the
+//                                 normal queue
+//       folder=Daily Morning   -> the file is saved in that subfolder
+//   GET  ?action=morning                     -> return TODAY's row from the
+//                                        "Morning" tab (BD date from the file
+//                                        name morning_YYYY-MM-DD.mp4) without
+//                                        removing it; rows of earlier days or
+//                                        without a date are dropped, and
+//                                        morning videos older than 14 days
+//                                        are trashed
+//   GET  ?action=morning_done&name=<file>    -> remove that row once posted
+//   GET  ?action=list&queue=morning          -> list the Morning tab
+// The normal queue is always the FIRST tab; keep "Morning" after it.
 
 var FOLDER_ID = '1EoF0dEYPL6prxpLMW6bB5SCY_4-0Mtvs';
+var MORNING_TAB = 'Morning';
+var MORNING_KEEP_DAYS = 14;
 
 var IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
 var VIDEO_EXTS = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'];
@@ -50,8 +68,12 @@ function doGet(e) {
 
   if (action === 'add') {
     result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai);
+  } else if (action === 'morning') {
+    result = peekMorningPost();
+  } else if (action === 'morning_done') {
+    result = ackMorningPost(e.parameter.name);
   } else if (action === 'list') {
-    result = listPosts();
+    result = listPosts(e.parameter.queue);
   } else if (action === 'clear') {
     result = clearQueue();
   } else {
@@ -70,6 +92,12 @@ function doPost(e) {
   ensureHeaders();
   try {
     var p = (e && e.parameter) ? e.parameter : {};
+    if (!p.file_b64 && p.action === 'add') {
+      // Queue only, no upload: image = a Drive file name or a public https
+      // link (the morning video is served by the daily-calendar service).
+      return jsonOut(addPost(String(p.post || ''), String(p.image || ''),
+                             p.ai, p.queue));
+    }
     if (!p.file_b64) {
       return jsonOut({ status: 'error', message: 'Missing file_b64 form field.', receivedKeys: Object.keys(p) });
     }
@@ -77,6 +105,9 @@ function doPost(e) {
     var mime = String(p.mime || '').trim() || 'application/octet-stream';
     var blob = Utilities.newBlob(Utilities.base64Decode(String(p.file_b64)), mime, name);
     var folder = DriveApp.getFolderById(FOLDER_ID);
+    if (p.folder) {
+      folder = getOrCreateSubfolder(folder, String(p.folder));
+    }
     // Replace any same-name file in the folder to avoid duplicates.
     var existing = folder.getFilesByName(name);
     while (existing.hasNext()) {
@@ -93,7 +124,7 @@ function doPost(e) {
     var result = { status: 'uploaded', name: file.getName(), id: file.getId(), url: driveDownloadUrl(file) };
     if (p.post) {
       var aiVal = (p.ai === undefined || p.ai === null || p.ai === '') ? 'yes' : String(p.ai);
-      var addRes = addPost(String(p.post), file.getName(), aiVal);
+      var addRes = addPost(String(p.post), file.getName(), aiVal, p.queue);
       if (addRes && addRes.status === 'added') {
         result.status = 'added';
       } else {
@@ -112,8 +143,23 @@ function jsonOut(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function getSheet() {
-  return SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+function getSheet(queue) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (queue === 'morning') {
+    var tab = ss.getSheetByName(MORNING_TAB);
+    if (!tab) {
+      // Added at the end so the normal queue stays the first tab.
+      tab = ss.insertSheet(MORNING_TAB, ss.getSheets().length);
+      tab.getRange(1, 1, 1, 3).setValues([['Post', 'Image', 'AI_Made?']]);
+    }
+    return tab;
+  }
+  return ss.getSheets()[0];
+}
+
+function getOrCreateSubfolder(parent, name) {
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
 }
 
 function ensureHeaders() {
@@ -133,16 +179,16 @@ function ensureHeaders() {
   }
 }
 
-function addPost(post, image, ai) {
+function addPost(post, image, ai, queue) {
   if (!post) return { status: 'error', message: 'Missing post param' };
-  var sheet = getSheet();
+  var sheet = getSheet(queue);
   var aiVal = (ai === undefined || ai === null || ai === '') ? 'yes' : ai;
   sheet.appendRow([post, image || '', aiVal]);
   return { status: 'added' };
 }
 
-function listPosts() {
-  var sheet = getSheet();
+function listPosts(queue) {
+  var sheet = getSheet(queue);
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { posts: [] };
   var readCols = Math.max(3, sheet.getLastColumn());
@@ -196,6 +242,78 @@ function popNextPost() {
     mediaUrl = getRandomImage();
   }
   return { post: post, image: mediaUrl, video: null, ai_generated: ai_generated };
+}
+
+function peekMorningPost() {
+  var none = { post: null, image: null, video: null, ai_generated: true };
+  var sheet = getSheet('morning');
+  var today = Utilities.formatDate(new Date(), 'Asia/Dhaka', 'yyyy-MM-dd');
+  trashOldMorningVideos();
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return none;
+  var values = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
+  var found = null, url = null;
+  // Walk bottom-up so deleting rows does not shift the ones still to check.
+  for (var i = values.length - 1; i >= 0; i--) {
+    var name = String(values[i][1] || '');
+    var m = name.match(/(\d{4}-\d{2}-\d{2})/);
+    if (!m || m[1] < today) {
+      sheet.deleteRow(i + 2);   // missed day or undated: never post it
+      continue;
+    }
+    if (m[1] === today && !found && values[i][0]) {
+      var u = /^https?:\/\//.test(name) ? name : getMorningFileUrl(name);
+      if (u) { found = values[i]; url = u; }
+    }
+  }
+  if (!found) return none;
+  var aiCell = (found[2] || '').toString().trim().toLowerCase();
+  return { post: found[0], video: url, image: null, name: String(found[1]),
+           ai_generated: aiCell !== 'no' };
+}
+
+function ackMorningPost(name) {
+  if (!name) return { status: 'error', message: 'Missing name' };
+  var sheet = getSheet('morning');
+  var lastRow = sheet.getLastRow();
+  var removed = 0;
+  if (lastRow >= 2) {
+    var values = sheet.getRange(2, 2, lastRow - 1, 1).getValues();
+    for (var i = values.length - 1; i >= 0; i--) {
+      if (String(values[i][0]) === String(name)) {
+        sheet.deleteRow(i + 2);
+        removed++;
+      }
+    }
+  }
+  return { status: 'done', removed: removed };
+}
+
+function getMorningFileUrl(name) {
+  try {
+    var it = DriveApp.getFolderById(FOLDER_ID).getFoldersByName('Daily Morning');
+    if (!it.hasNext()) return null;
+    var files = it.next().getFilesByName(name);
+    return files.hasNext() ? driveDownloadUrl(files.next()) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function trashOldMorningVideos() {
+  try {
+    var it = DriveApp.getFolderById(FOLDER_ID).getFoldersByName('Daily Morning');
+    if (!it.hasNext()) return;
+    var cutoff = new Date(Date.now() - MORNING_KEEP_DAYS * 24 * 3600 * 1000);
+    var files = it.next().getFiles();
+    while (files.hasNext()) {
+      var f = files.next();
+      if (f.getDateCreated() < cutoff) f.setTrashed(true);
+    }
+  } catch (e) {
+    // Cleanup is best-effort; never block the morning post.
+  }
 }
 
 function getFileUrlByName(filename) {

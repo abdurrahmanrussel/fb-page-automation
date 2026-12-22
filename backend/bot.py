@@ -87,6 +87,11 @@ class TenantBot:
         self._posted_today: set = set()
         self._last_post_date = None
 
+        # Morning video slot state (see check_morning_post)
+        self._morning_done_date = None
+        self._morning_next_check = 0.0
+        self._morning_running = False
+
         # Reply tracking — preloaded from sqlite so a restart mid-conversation
         # can't cause a double-reply (previously in-memory only, reset on
         # every restart, relying solely on the startup backlog-seed pass).
@@ -1144,28 +1149,98 @@ class TenantBot:
             if not post_text:
                 self._log("info", "No post available for %s — skipping.", post_time)
                 continue
-            self._post_to_page(post_text, image_url, video_url, ai_generated)
-            if self.t.instagram_enabled:
-                self._post_to_instagram(post_text, image_url, video_url, ai_generated)
-            if self.t.threads_enabled:
-                self._post_to_threads(post_text, image_url, video_url, ai_generated)
-            if self.t.youtube_enabled:
-                # YouTube's chunked resumable upload can take minutes for large
-                # videos; run it in a background daemon thread so it never
-                # blocks the 5s comment/inbox poll loop.
-                threading.Thread(
-                    target=self._post_to_youtube,
-                    args=(post_text, video_url, ai_generated),
-                    daemon=True,
-                ).start()
-            if self.t.tiktok_enabled:
-                # Upload + publish can take minutes, so keep it off the poll loop.
-                threading.Thread(
-                    target=self._post_to_tiktok,
-                    args=(post_text, video_url, ai_generated),
-                    daemon=True,
-                ).start()
+            self._publish_everywhere(post_text, image_url, video_url, ai_generated)
             self._log("info", "Auto-post done at %s.", post_time)
+
+    def _publish_everywhere(self, post_text, image_url, video_url, ai_generated):
+        """Post to the FB page and every enabled cross-post platform."""
+        self._post_to_page(post_text, image_url, video_url, ai_generated)
+        if self.t.instagram_enabled:
+            self._post_to_instagram(post_text, image_url, video_url, ai_generated)
+        if self.t.threads_enabled:
+            self._post_to_threads(post_text, image_url, video_url, ai_generated)
+        if self.t.youtube_enabled:
+            # YouTube's chunked resumable upload can take minutes for large
+            # videos; run it in a background daemon thread so it never
+            # blocks the 5s comment/inbox poll loop.
+            threading.Thread(
+                target=self._post_to_youtube,
+                args=(post_text, video_url, ai_generated),
+                daemon=True,
+            ).start()
+        if self.t.tiktok_enabled:
+            # Upload + publish can take minutes, so keep it off the poll loop.
+            threading.Thread(
+                target=self._post_to_tiktok,
+                args=(post_text, video_url, ai_generated),
+                daemon=True,
+            ).start()
+
+    # How long after morning_post the bot keeps looking for today's video
+    # (the video service renders on a slow free CPU and may be late).
+    MORNING_WINDOW_MIN = 240
+    MORNING_RETRY_SEC = 300
+
+    def check_morning_post(self):
+        """Post today's morning video once, from the Sheet's "Morning" tab.
+
+        From morning_post until MORNING_WINDOW_MIN later, every
+        MORNING_RETRY_SEC seconds, start a background run (so comment and
+        inbox polling never wait on video uploads) that:
+          1. asks the Apps Script for today's row (action=morning, read only),
+          2. publishes it everywhere,
+          3. confirms (action=morning_done), which removes the row.
+        If anything fails before step 3, the row stays and the next retry
+        posts it. A missed day is dropped by the script, never posted late.
+        """
+        if not self.t.morning_post or not self.t.google_script_url:
+            return
+        now = datetime.now(timezone.utc) + BD_TZ
+        if self._morning_done_date == now.date() or self._morning_running:
+            return
+        mh, mm = map(int, self.t.morning_post.split(":"))
+        diff = (now.hour * 60 + now.minute) - (mh * 60 + mm)
+        if not (0 <= diff < self.MORNING_WINDOW_MIN):
+            return
+        if time.time() < self._morning_next_check:
+            return
+        self._morning_next_check = time.time() + self.MORNING_RETRY_SEC
+        self._morning_running = True
+        threading.Thread(target=self._run_morning_post, args=(now.date(),),
+                         daemon=True).start()
+
+    def _run_morning_post(self, day):
+        try:
+            resp = requests.get(self.t.google_script_url,
+                                params={"action": "morning"}, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            post = data.get("post") or None
+            video = _fix_image_url(data.get("video") or "") or None
+            name = data.get("name") or ""
+            if not post or not video or not name:
+                self._log("info", "Morning video not ready yet — will retry.")
+                return
+            ai_raw = data.get("ai_generated")
+            ai_generated = True if ai_raw is None else (
+                ai_raw if isinstance(ai_raw, bool)
+                else str(ai_raw).strip().lower() != "no")
+            self._log("info", "Posting morning video %s: %.60s...", name, post)
+            self._publish_everywhere(post, None, video, ai_generated)
+            # Published: never post it again today, even if the ack fails.
+            self._morning_done_date = day
+            try:
+                requests.get(self.t.google_script_url,
+                             params={"action": "morning_done", "name": name},
+                             timeout=60)
+            except Exception as e:
+                self._log("warning", "Morning ack failed (row stays, "
+                          "dropped tomorrow): %s", e)
+            self._log("info", "Morning post done.")
+        except Exception as e:
+            self._log("error", "Morning post failed, will retry: %s", e)
+        finally:
+            self._morning_running = False
 
     # ── Main loop ──────────────────────────────────────────────────────────────
 
@@ -1199,6 +1274,10 @@ class TenantBot:
             time.sleep(POLL_INTERVAL)
             try:
                 self.check_scheduled_post()
+                try:
+                    self.check_morning_post()
+                except Exception as e:
+                    self._log("error", "Morning check error: %s", e)
                 self.check_comments()
                 self.check_inbox()
             except Exception as e:
