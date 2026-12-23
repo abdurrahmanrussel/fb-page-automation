@@ -26,6 +26,7 @@ from googleapiclient.http import MediaFileUpload
 
 import memory
 from ai_engine import TenantAI
+from catalog import catalog_context
 from pricing import detect_operators, fetch_pricing, format_pricing_context, is_pricing_relevant
 from tenant import Tenant
 
@@ -125,10 +126,12 @@ class TenantBot:
         time. format_pricing_context() ships ~12-13KB of Bangla text; most
         comments/messages aren't pricing questions at all, so this was
         pure waste on every single reply for the 3 reseller tenants."""
+        products = catalog_context(self.t.catalog_url)
         if not self.t.pricing_sheet_url or not is_pricing_relevant(text):
-            return ""
+            return products
         operators = detect_operators(text)
-        return format_pricing_context(self.t.pricing_sheet_url, operators or None)
+        pricing = format_pricing_context(self.t.pricing_sheet_url, operators or None)
+        return "\n\n".join(p for p in (pricing, products) if p)
 
     # ── Comment polling ────────────────────────────────────────────────────────
 

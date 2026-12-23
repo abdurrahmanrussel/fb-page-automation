@@ -216,6 +216,46 @@ class TenantAI:
                 raise
         raise RuntimeError(f"[{self.tenant.slug}] All Groq clients exhausted")
 
+    # ── Second check before sending ────────────────────────────────────────────
+
+    def _review(self, draft: str, customer_text: str, extra_context: str = "") -> str:
+        """Check a drafted reply once more and return a corrected version.
+
+        Only when the tenant sets review_replies. Any problem (error, empty,
+        a much longer answer that looks like an explanation) keeps the draft.
+        """
+        if not self.tenant.review_replies or not draft or draft.strip() == "NO_REPLY_NEEDED":
+            return draft
+        system = (
+            "তুমি একটা বাংলাদেশি বীজের দোকানের রিপ্লাই চেক করছো। গ্রাহককে পাঠানোর আগে "
+            "রিপ্লাইটা যাচাই করো:\n"
+            "১. বানান আর বাক্য শুদ্ধ ও স্বাভাবিক বাংলা কি না।\n"
+            "২. টোন বন্ধুর মতো উষ্ণ আর ভদ্র (\"আপনি\") কি না; ভাইয়া/আপু/স্যার/ম্যাম থাকলে সরিয়ে দাও।\n"
+            "৩. দাম, স্টক, লিংক আর ফোন নম্বর নিচের তথ্যের সাথে হুবহু মেলে কি না; বানানো "
+            "কিছু থাকলে সরিয়ে দাও। ৳ চিহ্নের পাশে আবার 'টাকা' থাকলে 'টাকা' বাদ দাও।\n"
+            "৪. গ্রাহকের কথার সাথে উত্তরটা মেলে কি না।\n"
+            "সব ঠিক থাকলে রিপ্লাইটা হুবহু ফেরত দাও। ভুল থাকলে শুধু ঠিক করা রিপ্লাইটা "
+            "দাও। কোনো ব্যাখ্যা, শিরোনাম বা উদ্ধৃতিচিহ্ন লিখবে না, দৈর্ঘ্য প্রায় একই রাখবে।"
+        )
+        facts = f"{self.tenant.base_prompt}\n\n{extra_context}".strip()
+        try:
+            checked = self._chat(
+                messages=[
+                    {"role": "system", "content": system + "\n\nতথ্য:\n" + facts},
+                    {"role": "user", "content": f"গ্রাহক: {customer_text}\n\nরিপ্লাই:\n{draft}"},
+                ],
+                max_tokens=max(self.tenant.comment_max_tokens, self.tenant.inbox_max_tokens),
+                temperature=0.2,
+            ).strip().strip('"\u201c\u201d')
+        except Exception as e:
+            logger.warning("[%s] Reply check failed, sending the draft: %s", self.tenant.slug, e)
+            return draft
+        if not checked or "NO_REPLY_NEEDED" in checked or len(checked) > 2 * len(draft) + 80:
+            return draft
+        if checked != draft:
+            logger.info("[%s] Reply corrected by the check.", self.tenant.slug)
+        return checked
+
     # ── Public reply generators ────────────────────────────────────────────────
 
     def generate_comment_reply(self, comment_text: str, post_text: str = "", extra_context: str = "") -> str:
@@ -224,7 +264,7 @@ class TenantAI:
         if extra_context:
             system = f"{system}\n\n{extra_context}"
         try:
-            return self._chat(
+            draft = self._chat(
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": f'{context}কমেন্ট: "{comment_text}"'},
@@ -232,6 +272,7 @@ class TenantAI:
                 max_tokens=self.tenant.comment_max_tokens,
                 temperature=self.tenant.temperature,
             )
+            return self._review(draft, comment_text, extra_context)
         except Exception as e:
             logger.error("[%s] AI comment reply failed: %s", self.tenant.slug, e)
             return self.tenant.comment_fallback
@@ -245,11 +286,12 @@ class TenantAI:
             messages.extend(history[-4:])
         messages.append({"role": "user", "content": user_message})
         try:
-            return self._chat(
+            draft = self._chat(
                 messages=messages,
                 max_tokens=self.tenant.inbox_max_tokens,
                 temperature=self.tenant.temperature,
             )
+            return self._review(draft, user_message, extra_context)
         except Exception as e:
             logger.error("[%s] AI inbox reply failed: %s", self.tenant.slug, e)
             return self.tenant.inbox_fallback

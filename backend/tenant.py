@@ -102,6 +102,11 @@ class Tenant:
     # extra AI context per reply for reseller tenants. Not a secret, kept in
     # the yaml directly rather than an env var.
     pricing_sheet_url: str = ""
+    # Public product catalogue CSV (Meta catalog export). Its product list is
+    # given to the AI for every comment and inbox reply (see catalog.py).
+    catalog_url: str = ""
+    # Check each AI reply once more (spelling, facts, tone) before sending.
+    review_replies: bool = False
 
     # Business identity
     contact_number: str = ""
@@ -189,6 +194,8 @@ class Tenant:
             buffer_organization_id=data.get("buffer_organization_id", ""),
             buffer_tiktok_channel_id=data.get("buffer_tiktok_channel_id", ""),
             pricing_sheet_url=data.get("pricing_sheet_url", ""),
+            catalog_url=data.get("catalog_url", ""),
+            review_replies=bool(data.get("review_replies", False)),
             contact_number=data.get("contact_number", ""),
             email=data.get("email", ""),
             location=data.get("location", ""),

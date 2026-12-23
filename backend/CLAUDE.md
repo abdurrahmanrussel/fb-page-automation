@@ -9,6 +9,12 @@ For every tenant the bot:
   last 24 hours, on posts from the last 7 days). AI: Ollama Cloud `glm-5.2` first (needs `reasoning_effort: none`),
   then `gpt-oss:120b`, `gpt-oss:20b`, `deepseek-v4-flash`; Groq (tenant
   `ai.model`) only if Ollama fails
+- Product answers from `catalog_url` (public CSV, Meta catalog export; Prime
+  Seed: Drive `products/meta-catalog.csv`): `catalog.py` gives the AI every
+  product's name, price, stock and link, cached 6 h, last good copy kept
+- `review_replies: true`: each reply is checked by a second AI call
+  (spelling, tone, facts vs the catalogue) before sending; on any problem
+  the draft is sent
 - Replies to **Messenger inbox** messages (with conversation history).
   Instagram DMs are not handled (the page token lacks `instagram_manage_messages`)
 - Publishes **scheduled auto-posts** — three modes, chosen per tenant (see below)
