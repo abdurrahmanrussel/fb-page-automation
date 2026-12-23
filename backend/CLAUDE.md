@@ -5,12 +5,16 @@ A **multi-tenant Facebook Page automation engine**. A single deployment runs
 many Facebook pages from one hosting account — each page is a *tenant*.
 
 For every tenant the bot:
-- Replies to **post comments** with Groq AI (llama-3.3-70b-versatile)
-- Replies to **Messenger inbox** messages (with conversation history)
+- Replies to **post comments** on Facebook and Instagram (comments from the
+  last 24 hours, on posts from the last 7 days). AI: Ollama Cloud `glm-5.2` first (needs `reasoning_effort: none`),
+  then `gpt-oss:120b`, `gpt-oss:20b`, `deepseek-v4-flash`; Groq (tenant
+  `ai.model`) only if Ollama fails
+- Replies to **Messenger inbox** messages (with conversation history).
+  Instagram DMs are not handled (the page token lacks `instagram_manage_messages`)
 - Publishes **scheduled auto-posts** — three modes, chosen per tenant (see below)
 - Serves a **canned list/pricing response** when pricing keywords are detected (no AI)
 
-No webhooks needed — pure polling every 15 seconds per tenant.
+No webhooks needed — polling: inbox every 5 seconds, comments every 30 seconds.
 
 ## Cross-Posting (Instagram + Threads)
 In addition to the FB page post, each scheduled auto-post can optionally be
@@ -102,6 +106,11 @@ the tenant's Google Sheet queue via Apps Script. See `apps_script_clean.js`;
 has subfolders, else falls back to flat files in the root folder — falls back
 to `null` (text-only post) if the folder is empty/missing rather than failing
 the whole request.
+
+Columns: A Post, B Image (file name), C AI_Made?, D First_Comment (optional).
+A non-empty D is posted by the page as its own first comment on Facebook and
+Instagram right after publishing (`_post_first_comment`). Older script
+versions don't return `first_comment`; the bot then just skips the comment.
 
 ## Reseller Tenants: Operator Recognition
 
@@ -206,11 +215,18 @@ python download_images.py "facebook marketing" 50
 ## Bot Behaviour (per tenant)
 
 ### Comments
-- Short 1–2 line AI reply + tenant's `comment_suffix`
+- Short 1–2 line AI reply + tenant's `comment_suffix`, posted under the
+  top-level comment
+- A thread counts as answered when its newest comment is the page's own (FB)
+  or the account's own (IG). This is read from the page, not local memory, so
+  comments that arrive during a restart still get answered. No startup seeding.
+- No text (photo/sticker/GIF only), unclear, or emoji-only → no reply
 
 ### Inbox (Messenger)
-- Voice message → asks for text (`voice_message_reply`)
-- Image only → ignored
+- Voice message → transcribed (Groq Whisper); if that fails → no reply
+- Image → described by an Ollama vision model; unclear or failed → no reply
+- Sticker only, video, file or any other attachment → no reply
+- Message the AI doesn't understand → no reply (NO_REPLY_NEEDED)
 - Pricing/list keyword → raw `list_response` (no AI, no hallucination)
 - Otherwise → AI reply with last 4 turns of history
 - One reply per poll cycle

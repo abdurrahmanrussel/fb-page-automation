@@ -59,7 +59,9 @@ _HUMAN_VOICE_GUARD = (
 )
 
 OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "")
-OLLAMA_MODELS = ["gpt-oss:120b", "gpt-oss:20b", "deepseek-v4-flash:0731"]
+# Tried in order. GLM must run with reasoning off: with any thinking it spends
+# the whole token budget on reasoning and returns empty text.
+OLLAMA_MODELS = ["glm-5.2", "gpt-oss:120b", "gpt-oss:20b", "deepseek-v4-flash:0731"]
 OLLAMA_VISION_MODELS = ["gemma4:31b", "qwen3.5:397b"]  # gpt-oss/deepseek don't accept images
 OLLAMA_URL = "https://ollama.com/v1/chat/completions"
 WHISPER_MODEL = "whisper-large-v3-turbo"
@@ -76,6 +78,9 @@ _SKIP_INSTRUCTION_INBOX = (
     'আলাইকুম" এই ধরনের অভ্যর্থনা/গ্রিটিং কখনো স্কিপ করবে না, বিশেষ করে যদি এটাই '
     "কনভারসেশনের প্রথম মেসেজ হয় — এটা আলোচনা শুরু করার চেষ্টা, স্বীকৃতি না। এক্ষেত্রে "
     "সবসময় ছোট্ট, উষ্ণ একটা গ্রিটিং রিপ্লাই দিও।"
+    + "\n\nযদি মেসেজটা বুঝতে না পারো — অস্পষ্ট, অর্থহীন, এমন ভাষা যা বোঝা যায় না, বা "
+    "গ্রাহক কী জানতে চাইছেন পরিষ্কার না — তাহলে অনুমান করে উত্তর দেবে না, ঠিক এইটুকু "
+    "লিখবে: NO_REPLY_NEEDED।"
 )
 
 # Applied to every generated message via _chat() — the model has swapped in
@@ -94,6 +99,8 @@ _SKIP_INSTRUCTION_COMMENT = (
     "লিখে ঠিক এইটুকু লিখবে: NO_REPLY_NEEDED। কিন্তু প্রশংসামূলক/ভালো লাগার কমেন্টে "
     '(যেমন "ভালো লাগলো", "সুন্দর পোস্ট") ছোট্ট একটা উষ্ণ ধন্যবাদসূচক রিপ্লাই দিও — '
     "এগুলো স্কিপ করবে না।"
+    "\n\nকমেন্টটা বুঝতে না পারলে — অস্পষ্ট, অর্থহীন, বা কী বলতে চাইছে পরিষ্কার না — "
+    "অনুমান করে উত্তর দেবে না, ঠিক এইটুকু লিখবে: NO_REPLY_NEEDED।"
 )
 
 
@@ -103,7 +110,7 @@ def _ollama_chat_one(model: str, messages: list, max_tokens: int, temperature: f
         headers={"Authorization": f"Bearer {OLLAMA_API_KEY}"},
         json={
             "model": model,
-            "reasoning_effort": "low",
+            "reasoning_effort": "none" if model.startswith("glm") else "low",
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,

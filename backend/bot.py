@@ -42,6 +42,9 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 BUFFER_API = "https://api.buffer.com"
 BUFFER_UPLOADS = "https://uploads.buffer.com/uploads/url"
 POLL_INTERVAL = 5  # seconds
+COMMENT_WINDOW = timedelta(hours=24)  # answer comments written this recently
+POST_WINDOW = timedelta(days=7)  # ...on posts published this recently
+COMMENT_CHECK_SEC = 30  # comments are checked less often than the inbox
 BD_TZ = timedelta(hours=6)  # Bangladesh = UTC+6
 
 _BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
@@ -99,6 +102,9 @@ class TenantBot:
         self.replied_messages: set = memory.load_replied_ids(self.slug, "message")
 
         self._stop = False
+        self._next_comment_check = 0.0
+        self._own_comment_ids: set = set()   # replies/first comments we posted
+        self._comment_failures: dict = {}    # comment id -> failed reply attempts
 
         # Instagram user ID cache (resolved from FB page on first use)
         self._ig_user_id: str = ""
@@ -127,33 +133,23 @@ class TenantBot:
     # ── Comment polling ────────────────────────────────────────────────────────
 
     def _get_recent_posts(self):
+        """Page posts from the last POST_WINDOW, each with its comment
+        threads (top-level comments and their replies), in one request."""
+        since = int((datetime.now(timezone.utc) - POST_WINDOW).timestamp())
         resp = requests.get(
             f"{GRAPH}/{self.t.page_id}/posts",
             params={
                 "access_token": self.t.page_access_token,
-                "limit": 5,
-                "fields": "id,message,story,created_time",
+                "since": since,
+                "limit": 70,
+                "fields": "id,message,story,created_time,"
+                          "comments.filter(toplevel).limit(100){id,from,message,created_time,"
+                          "comments.limit(50){id,from,message,created_time}}",
             },
-            timeout=10,
+            timeout=30,
         )
         if not resp.ok:
-            self._log("error", "Failed to fetch posts: %s", resp.text)
-            return []
-        return resp.json().get("data", [])
-
-    def _get_comments(self, post_id):
-        resp = requests.get(
-            f"{GRAPH}/{post_id}/comments",
-            params={
-                "access_token": self.t.page_access_token,
-                "filter": "stream",
-                "limit": 25,
-                "fields": "id,from,message,created_time",
-            },
-            timeout=10,
-        )
-        if not resp.ok:
-            self._log("error", "Failed to fetch comments for %s: %s", post_id, resp.text)
+            self._log("error", "Failed to fetch posts: %s", resp.text[:300])
             return []
         return resp.json().get("data", [])
 
@@ -161,36 +157,138 @@ class TenantBot:
         resp = requests.post(
             f"{GRAPH}/{comment_id}/comments",
             data={"message": message, "access_token": self.t.page_access_token},
-            timeout=10,
+            timeout=15,
         )
         if resp.ok:
+            self._own_comment_ids.add(resp.json().get("id", ""))
             self._log("info", "Replied to comment %s", comment_id)
-        else:
-            self._log("error", "Failed comment reply %s: %s", comment_id, resp.text)
+            return True
+        self._log("error", "Failed comment reply %s: %s", comment_id, resp.text[:300])
+        return False
 
-    def check_comments(self, reply=True):
-        posts = self._get_recent_posts()
-        for post in posts:
-            comments = self._get_comments(post["id"])
-            for comment in comments:
-                cid = comment["id"]
-                from_id = comment.get("from", {}).get("id", "")
-                if from_id == self.t.page_id:
-                    continue
-                if cid in self.replied_comments:
-                    continue
-                self.replied_comments.add(cid)
-                memory.mark_replied(self.slug, "comment", cid)
-                if reply:
-                    post_text = post.get("message") or post.get("story") or ""
-                    comment_text = comment.get("message", "")
-                    pricing_ctx = self._pricing_context_for(comment_text)
-                    ai_reply = self.ai.generate_comment_reply(comment_text, post_text, pricing_ctx)
-                    if ai_reply.strip() == "NO_REPLY_NEEDED":
-                        self._log("info", "Skipping comment %s — no reply needed", cid)
-                        continue
-                    full_reply = ai_reply + self.t.comment_suffix
-                    self._reply_to_comment(cid, full_reply)
+    def _reply_to_ig_comment(self, comment_id, message):
+        resp = requests.post(
+            f"{GRAPH}/{comment_id}/replies",
+            data={"message": message, "access_token": self.t.page_access_token},
+            timeout=15,
+        )
+        if resp.ok:
+            self._own_comment_ids.add(resp.json().get("id", ""))
+            self._log("info", "Replied to Instagram comment %s", comment_id)
+            return True
+        self._log("error", "Failed Instagram comment reply %s: %s", comment_id, resp.text[:300])
+        return False
+
+    @staticmethod
+    def _last_unanswered(thread, is_own):
+        """The newest comment in a thread, if it isn't ours. A thread whose
+        newest item is our own reply is already answered. Checking the page
+        itself (not only local memory) means comments that arrived while the
+        bot was restarting still get answered."""
+        items = sorted(thread, key=lambda c: c.get("created_time") or c.get("timestamp") or "")
+        if not items or is_own(items[-1]):
+            return None
+        return items[-1]
+
+    def _is_ours(self, comment):
+        """A comment this bot posted since it started (reply or first comment)."""
+        return comment.get("id") in self._own_comment_ids
+
+    def _answer_comment(self, comment, thread_id, post_text, platform):
+        cid = comment["id"]
+        if cid in self.replied_comments:
+            return
+        created = comment.get("created_time") or comment.get("timestamp") or ""
+        try:
+            if datetime.strptime(created, "%Y-%m-%dT%H:%M:%S%z") < datetime.now(timezone.utc) - COMMENT_WINDOW:
+                return
+        except ValueError:
+            return
+        self.replied_comments.add(cid)
+        memory.mark_replied(self.slug, "comment", cid)
+        text = (comment.get("message") or comment.get("text") or "").strip()
+        if not text:
+            # Photo, sticker or GIF only: nothing we can read, so stay silent.
+            self._log("info", "Skipping %s comment %s — no text", platform, cid)
+            return
+        ai_reply = self.ai.generate_comment_reply(text, post_text, self._pricing_context_for(text))
+        if ai_reply.strip() == "NO_REPLY_NEEDED":
+            self._log("info", "Skipping %s comment %s — no reply needed", platform, cid)
+            return
+        # Reply on the top-level comment, so the answer stays in its thread.
+        try:
+            if platform == "instagram":
+                ok = self._reply_to_ig_comment(thread_id, ai_reply + self.t.comment_suffix)
+            else:
+                ok = self._reply_to_comment(thread_id, ai_reply + self.t.comment_suffix)
+        except Exception as e:
+            self._log("error", "Comment reply %s error: %s", cid, type(e).__name__)
+            ok = False
+        if not ok:
+            # Try again on a later check, at most 3 times in all.
+            self._comment_failures[cid] = self._comment_failures.get(cid, 0) + 1
+            if self._comment_failures[cid] < 3:
+                self.replied_comments.discard(cid)
+
+    def check_comments(self):
+        """Answer comments from the last COMMENT_WINDOW on Facebook (and
+        Instagram) posts from the last POST_WINDOW. Runs every
+        COMMENT_CHECK_SEC, not on every 5s poll."""
+        if time.time() < self._next_comment_check:
+            return
+        self._next_comment_check = time.time() + COMMENT_CHECK_SEC
+
+        def is_page(c):
+            return (c.get("from") or {}).get("id") == self.t.page_id or self._is_ours(c)
+
+        for post in self._get_recent_posts():
+            post_text = post.get("message") or post.get("story") or ""
+            for top in (post.get("comments") or {}).get("data", []):
+                replies = (top.get("comments") or {}).get("data", [])
+                last = self._last_unanswered([top, *replies], is_page)
+                if last:
+                    self._answer_comment(last, top["id"], post_text, "facebook")
+
+        if self.t.instagram_enabled:
+            try:
+                self._check_instagram_comments()
+            except Exception as e:
+                self._log("error", "Instagram comment check error: %s", type(e).__name__)
+
+    def _check_instagram_comments(self):
+        ig_id = self.t.instagram_user_id or self._get_instagram_user_id()
+        if not ig_id:
+            return
+        resp = requests.get(
+            f"{GRAPH}/{ig_id}/media",
+            params={
+                "access_token": self.t.page_access_token,
+                "limit": 60,
+                "fields": "id,caption,timestamp,username,"
+                          "comments.limit(100){id,text,from,username,timestamp,"
+                          "replies.limit(50){id,text,from,username,timestamp}}",
+            },
+            timeout=30,
+        )
+        if not resp.ok:
+            self._log("error", "Failed to fetch Instagram comments: %s", resp.text[:300])
+            return
+        cutoff = (datetime.now(timezone.utc) - POST_WINDOW).strftime("%Y-%m-%dT%H:%M:%S")
+        for media in resp.json().get("data", []):
+            if (media.get("timestamp") or "") < cutoff:
+                continue
+            own_name = media.get("username") or ""
+
+            def is_own(c, own_name=own_name):
+                return ((c.get("from") or {}).get("id") == ig_id
+                        or (own_name and c.get("username") == own_name)
+                        or self._is_ours(c))
+
+            for top in (media.get("comments") or {}).get("data", []):
+                replies = (top.get("replies") or {}).get("data", [])
+                last = self._last_unanswered([top, *replies], is_own)
+                if last:
+                    self._answer_comment(last, top["id"], media.get("caption") or "", "instagram")
 
     # ── Messenger polling ──────────────────────────────────────────────────────
 
@@ -235,7 +333,7 @@ class TenantBot:
             f"{GRAPH}/{conv_id}/messages",
             params={
                 "access_token": self.t.page_access_token,
-                "fields": "id,from,message,created_time,attachments",
+                "fields": "id,from,message,sticker,created_time,attachments",
                 "limit": 10,
             },
             timeout=10,
@@ -297,15 +395,27 @@ class TenantBot:
         attachments = latest_user_msg.get("attachments", {}).get("data", [])
 
         # Facebook returns "mime_type" (e.g. "image/jpeg", "audio/mp4"), not a
-        # "type" field — classify off that instead.
-        image_att = None
+        # "type" field — classify off that instead. Anything we can't read
+        # (video, file, link, a voice note or image that fails) gets no reply.
+        # A sticker arrives as an image attachment plus a "sticker" field.
+        image_atts = []
         audio_att = None
+        is_sticker = bool(latest_user_msg.get("sticker"))
         for a in attachments:
             mime = a.get("mime_type", "")
-            if mime.startswith("image/") and image_att is None:
-                image_att = a
-            elif (mime.startswith("audio/") or mime.startswith("video/")) and audio_att is None:
+            if is_sticker:
+                continue
+            if mime.startswith("image/"):
+                image_atts.append(a)
+            elif mime.startswith("audio/") and audio_att is None:
                 audio_att = a
+            else:
+                self._log("info", "Skipping message from %s — attachment we can't read (%s)",
+                          sender_id, mime or "unknown")
+                return
+        if not user_text and not image_atts and not audio_att:
+            self._log("info", "Skipping message from %s — sticker only", sender_id)
+            return
 
         if audio_att:
             url = (
@@ -319,10 +429,14 @@ class TenantBot:
                 self._log("info", "Transcribed voice message: %.60s...", transcribed)
                 user_text = transcribed
             else:
-                self._send_message(sender_id, self.t.voice_message_reply)
+                self._log("info", "Skipping message from %s — voice message not understood", sender_id)
                 return
 
-        if image_att:
+        if len(image_atts) > 3:
+            self._log("info", "Skipping message from %s — too many images to read", sender_id)
+            return
+        descriptions = []
+        for image_att in image_atts:
             url = image_att.get("image_data", {}).get("url")
             img_bytes = self._download_attachment(url) if url else None
             description = ""
@@ -334,15 +448,20 @@ class TenantBot:
                     mime,
                     "এটা একজন গ্রাহকের পাঠানো ছবি, কাস্টমার সার্ভিস কনভারসেশনে। ছবিতে কী "
                     "আছে সংক্ষেপে বাংলায় বর্ণনা করো (যেমন: পেমেন্ট/লেনদেনের স্ক্রিনশট, "
-                    "প্রোডাক্টের ছবি, কোনো সমস্যার ছবি, স্ক্রিনশট, ইত্যাদি)।",
-                )
-            if description:
-                if user_text:
-                    user_text = f"{user_text}\n[সাথে পাঠানো ছবিতে যা আছে: {description}]"
-                else:
-                    user_text = f"[গ্রাহক শুধু একটা ছবি পাঠিয়েছেন। ছবিতে যা আছে: {description}]"
-            elif not user_text:
-                return  # couldn't describe and no text either — nothing to reply to
+                    "প্রোডাক্টের ছবি, কোনো সমস্যার ছবি, স্ক্রিনশট, ইত্যাদি)। ছবিটা "
+                    "পরিষ্কার বোঝা না গেলে বা কী আছে নিশ্চিত না হলে অন্য কিছু না লিখে শুধু "
+                    "UNCLEAR লিখবে।",
+                ).strip()
+            if not description or "UNCLEAR" in description:
+                self._log("info", "Skipping message from %s — image not understood", sender_id)
+                return
+            descriptions.append(description)
+        if descriptions:
+            seen = " | ".join(descriptions)
+            if user_text:
+                user_text = f"{user_text}\n[সাথে পাঠানো ছবিতে যা আছে: {seen}]"
+            else:
+                user_text = f"[গ্রাহক শুধু ছবি পাঠিয়েছেন। ছবিতে যা আছে: {seen}]"
 
         # Pricing/list request → raw canned response (no AI, no hallucination)
         if self.t.is_list_request(user_text):
@@ -396,10 +515,11 @@ class TenantBot:
                 timeout=15,
             )
         if resp.ok:
-            self._log("info", "Auto-post published. ID: %s", resp.json().get("id", resp.json().get("post_id")))
-        else:
-            self._log("error", "Auto-post failed: %s", resp.text)
-        return resp.ok
+            post_id = resp.json().get("post_id") or resp.json().get("id")
+            self._log("info", "Auto-post published. ID: %s", post_id)
+            return str(post_id) if post_id else True
+        self._log("error", "Auto-post failed: %s", resp.text)
+        return False
 
     def _poll_fb_reel(self, video_id: str, max_wait: int = 300, interval: int = 10) -> str:
         """Wait for a finished reel to go live: "published", "error" or "timeout"."""
@@ -483,7 +603,7 @@ class TenantBot:
             state = self._poll_fb_reel(video_id)
             if state == "published":
                 self._log("info", "FB Reel published (ai=%s). ID: %s", ai_generated, video_id)
-                return True
+                return str(video_id)
             if state == "timeout":
                 self._log("warning", "FB Reel still processing after 5 minutes, check the page. ID: %s", video_id)
                 return False
@@ -508,8 +628,9 @@ class TenantBot:
                 timeout=60,
             )
             if resp.ok:
-                self._log("info", "FB long-form video published. ID: %s", resp.json().get("id", resp.json().get("post_id")))
-                return True
+                vid = resp.json().get("id") or resp.json().get("post_id")
+                self._log("info", "FB long-form video published. ID: %s", vid)
+                return str(vid) if vid else True
             self._log("error", "FB long-form video failed: %s", resp.text)
         except Exception as e:
             self._log("error", "FB long-form video error: %s", e)
@@ -633,8 +754,9 @@ class TenantBot:
                 timeout=15,
             )
             if resp.ok:
-                self._log("info", "Instagram post published. ID: %s", resp.json().get("id", ""))
-                return True
+                media_id = resp.json().get("id", "")
+                self._log("info", "Instagram post published. ID: %s", media_id)
+                return str(media_id) if media_id else True
             else:
                 self._log("error", "IG publish failed: %s", resp.text)
                 return False
@@ -972,7 +1094,9 @@ class TenantBot:
     def _get_next_post(self):
         """Fetch next queued post from the tenant's Google Sheet queue.
 
-        Returns (post, image_url, video_url, ai_generated). The Apps Script
+        Returns (post, image_url, video_url, ai_generated, first_comment).
+        `first_comment` (column D, optional) is posted as the page's own first
+        comment on Facebook and Instagram right after publishing. The Apps Script
         inspects the media filename in column B and returns `image` for image
         files or `video` for video files (e.g. a generated .mp4 reel uploaded
         to the Drive folder); exactly one of the two is set. `ai_generated`
@@ -981,7 +1105,7 @@ class TenantBot:
         """
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
-            return None, None, None, True
+            return None, None, None, True, None
         try:
             resp = requests.get(self.t.google_script_url, timeout=20)
             resp.raise_for_status()
@@ -997,15 +1121,17 @@ class TenantBot:
                 ai_generated = ai_raw
             else:
                 ai_generated = str(ai_raw).strip().lower() != "no"
+            first_comment = str(data.get("first_comment") or "").strip() or None
             if post:
                 kind = "video" if video else ("image" if image else "text")
-                self._log("info", "Got post from sheet (%s, ai=%s): %.60s...", kind, ai_generated, post)
+                self._log("info", "Got post from sheet (%s, ai=%s, first comment=%s): %.60s...",
+                          kind, ai_generated, "yes" if first_comment else "no", post)
             else:
                 self._log("info", "Sheet empty — no post to publish.")
-            return post, image, video, ai_generated
+            return post, image, video, ai_generated, first_comment
         except Exception as e:
             self._log("error", "Sheet fetch failed: %s", e)
-            return None, None, None, True
+            return None, None, None, True, None
 
     def _get_next_ai_post(self):
         """Fetch a random Drive topic+image, then AI-generate the caption from the topic name."""
@@ -1135,6 +1261,7 @@ class TenantBot:
                 continue
             self._posted_today.add(post_time)
 
+            first_comment = None
             if self.t.post_plan:
                 post_text, image_url, video_url = self._get_planned_post(post_time)
                 ai_generated = True  # bot-authored captions are AI-generated
@@ -1145,18 +1272,38 @@ class TenantBot:
                 post_text, image_url, video_url = self._get_next_ai_post()
                 ai_generated = True  # bot-authored captions are AI-generated
             else:
-                post_text, image_url, video_url, ai_generated = self._get_next_post()
+                post_text, image_url, video_url, ai_generated, first_comment = self._get_next_post()
             if not post_text:
                 self._log("info", "No post available for %s — skipping.", post_time)
                 continue
-            self._publish_everywhere(post_text, image_url, video_url, ai_generated)
+            self._publish_everywhere(post_text, image_url, video_url, ai_generated, first_comment)
             self._log("info", "Auto-post done at %s.", post_time)
 
-    def _publish_everywhere(self, post_text, image_url, video_url, ai_generated):
+    def _post_first_comment(self, label, object_id, edge, message):
+        """Add the page's own first comment under a post it just published."""
+        try:
+            resp = requests.post(
+                f"{GRAPH}/{object_id}/{edge}",
+                data={"message": message, "access_token": self.t.page_access_token},
+                timeout=30,
+            )
+            if resp.ok:
+                self._own_comment_ids.add(resp.json().get("id", ""))
+                self._log("info", "%s first comment added. ID: %s", label, resp.json().get("id", ""))
+            else:
+                self._log("error", "%s first comment failed: %s", label, resp.text[:300])
+        except Exception as e:
+            self._log("error", "%s first comment error: %s", label, type(e).__name__)
+
+    def _publish_everywhere(self, post_text, image_url, video_url, ai_generated, first_comment=None):
         """Post to the FB page and every enabled cross-post platform."""
-        self._post_to_page(post_text, image_url, video_url, ai_generated)
+        fb_id = self._post_to_page(post_text, image_url, video_url, ai_generated)
+        if first_comment and isinstance(fb_id, str):
+            self._post_first_comment("Facebook", fb_id, "comments", first_comment)
         if self.t.instagram_enabled:
-            self._post_to_instagram(post_text, image_url, video_url, ai_generated)
+            ig_id = self._post_to_instagram(post_text, image_url, video_url, ai_generated)
+            if first_comment and isinstance(ig_id, str):
+                self._post_first_comment("Instagram", ig_id, "comments", first_comment)
         if self.t.threads_enabled:
             self._post_to_threads(post_text, image_url, video_url, ai_generated)
         if self.t.youtube_enabled:
@@ -1246,9 +1393,10 @@ class TenantBot:
 
     def seed(self):
         """Mark existing comments/messages as replied so we don't reply to old ones."""
-        self._log("info", "Seeding existing comments and messages...")
+        # Comments need no seeding: check_comments looks at the page itself
+        # and only answers threads whose newest comment isn't ours.
+        self._log("info", "Seeding existing messages...")
         try:
-            self.check_comments(reply=False)
             self.check_inbox(reply=False)
         except Exception as e:
             self._log("error", "Seeding error: %s", e)
@@ -1278,10 +1426,14 @@ class TenantBot:
                     self.check_morning_post()
                 except Exception as e:
                     self._log("error", "Morning check error: %s", e)
-                self.check_comments()
-                self.check_inbox()
             except Exception as e:
                 self._log("error", "Unexpected error: %s", e)
+            # Separately, so a Facebook timeout in one doesn't skip the other.
+            for check in (self.check_comments, self.check_inbox):
+                try:
+                    check()
+                except Exception as e:
+                    self._log("error", "%s error: %s", check.__name__, type(e).__name__)
 
         self._log("info", "Bot stopped.")
 

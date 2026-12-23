@@ -76,18 +76,10 @@ list_response: |
   🌱 আমাদের বীজের তালিকা ও দাম জানতে যোগাযোগ করুন।
   বিস্তারিত জানতে কল করুন: 01XXX-XXXXXX 📞
 
-list_keywords:
-  - তালিকা
-  - list
-  - price
-  - দাম
-  - কত
-  - কি কি
-  - কী কী
-  - কোন কোন
-  - বীজ
-  - variety
-  - জাত
+# Off: these words ("বীজ", "কত", "দাম") are in most customer messages, and the
+# canned reply above still has a placeholder phone number. The AI answers
+# instead (it never invents prices). Add a product list before turning back on.
+list_keywords: []
 
 base_prompt: |
   তুমি Prime Seed BD-এর কাস্টমার সার্ভিস। আমরা মানসম্মত বীজ বিক্রি করি।

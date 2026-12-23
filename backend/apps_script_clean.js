@@ -2,8 +2,10 @@
 // Column A = post text, Column B = media filename (e.g. "01.jpg" image OR "reel.mp4" video)
 // Column C = AI_Made? ("yes" or blank = AI-generated [flagged on each platform];
 //            "no" = not AI-generated, no AI-disclosure flag sent)
+// Column D = First_Comment (optional): the bot posts it as the page's own first
+//            comment on Facebook and Instagram. Sent as `comment` on add.
 // Endpoints:
-//   GET  ?action=add&post=...&image=01.jpg&ai=yes  -> append post with linked media + AI flag
+//   GET  ?action=add&post=...&image=01.jpg&ai=yes&comment=...  -> append post (comment optional)
 //   GET  ?action=list                        -> list all queued posts
 //   GET  ?action=clear                       -> delete all queued posts
 //   GET  ?                                    -> pop next post + media, delete row
@@ -74,7 +76,7 @@ function doGet(e) {
   var result;
 
   if (action === 'add') {
-    result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai);
+    result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai, null, e.parameter.comment);
   } else if (action === 'morning') {
     result = peekMorningPost();
   } else if (action === 'clips') {
@@ -105,7 +107,7 @@ function doPost(e) {
       // Queue only, no upload: image = a Drive file name or a public https
       // link (the morning video is served by the daily-calendar service).
       return jsonOut(addPost(String(p.post || ''), String(p.image || ''),
-                             p.ai, p.queue));
+                             p.ai, p.queue, p.comment));
     }
     if (!p.file_b64) {
       return jsonOut({ status: 'error', message: 'Missing file_b64 form field.', receivedKeys: Object.keys(p) });
@@ -133,7 +135,7 @@ function doPost(e) {
     var result = { status: 'uploaded', name: file.getName(), id: file.getId(), url: driveDownloadUrl(file) };
     if (p.post) {
       var aiVal = (p.ai === undefined || p.ai === null || p.ai === '') ? 'yes' : String(p.ai);
-      var addRes = addPost(String(p.post), file.getName(), aiVal, p.queue);
+      var addRes = addPost(String(p.post), file.getName(), aiVal, p.queue, p.comment);
       if (addRes && addRes.status === 'added') {
         result.status = 'added';
       } else {
@@ -174,25 +176,30 @@ function getOrCreateSubfolder(parent, name) {
 function ensureHeaders() {
   var sheet = getSheet();
   var lastCol = sheet.getLastColumn();
-  var readCols = Math.max(3, lastCol);
+  var readCols = Math.max(4, lastCol);
   var row1 = sheet.getRange(1, 1, 1, readCols).getValues()[0];
   if (row1[0] === 'Post' && row1[1] === 'Image') {
-    // Header row exists — just add the AI_Made? header if it's missing.
+    // Header row exists — just add any missing headers.
     if (row1[2] !== 'AI_Made?') {
       sheet.getRange(1, 3, 1, 1).setValue('AI_Made?');
     }
+    if (row1[3] !== 'First_Comment') {
+      sheet.getRange(1, 4, 1, 1).setValue('First_Comment');
+    }
   } else {
-    // No proper header — insert one with all 3 columns.
+    // No proper header — insert one with all 4 columns.
     sheet.insertRowBefore(1);
-    sheet.getRange(1, 1, 1, 3).setValues([['Post', 'Image', 'AI_Made?']]);
+    sheet.getRange(1, 1, 1, 4).setValues([['Post', 'Image', 'AI_Made?', 'First_Comment']]);
   }
 }
 
-function addPost(post, image, ai, queue) {
+// comment (optional) = column D, posted by the bot as the first comment.
+function addPost(post, image, ai, queue, comment) {
   if (!post) return { status: 'error', message: 'Missing post param' };
   var sheet = getSheet(queue);
   var aiVal = (ai === undefined || ai === null || ai === '') ? 'yes' : ai;
-  sheet.appendRow([post, image || '', aiVal]);
+  // Leading ' keeps the comment as plain text ("017..." stays, "=..." is no formula).
+  sheet.appendRow([post, image || '', aiVal, comment ? "'" + String(comment) : '']);
   return { status: 'added' };
 }
 
@@ -200,13 +207,14 @@ function listPosts(queue) {
   var sheet = getSheet(queue);
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { posts: [] };
-  var readCols = Math.max(3, sheet.getLastColumn());
+  var readCols = Math.max(4, sheet.getLastColumn());
   var values = sheet.getRange(2, 1, lastRow - 1, readCols).getValues();
   var posts = [];
   for (var i = 0; i < values.length; i++) {
     if (values[i][0] !== '' && values[i][0] !== null) {
       var aiCell = (values[i][2] || '').toString().trim().toLowerCase();
-      posts.push({ post: values[i][0], image: values[i][1] || '', ai_generated: aiCell !== 'no' });
+      posts.push({ post: values[i][0], image: values[i][1] || '', ai_generated: aiCell !== 'no',
+                   first_comment: (values[i][3] || '').toString() });
     }
   }
   return { posts: posts };
@@ -226,12 +234,13 @@ function popNextPost() {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { post: null, image: null, ai_generated: true };
 
-  var readCols = Math.max(3, sheet.getLastColumn());
+  var readCols = Math.max(4, sheet.getLastColumn());
   var row = sheet.getRange(2, 1, 1, readCols).getValues()[0];
   var post = row[0];
   var imageName = row[1] || '';
   var aiCell = (row[2] || '').toString().trim().toLowerCase();
   var ai_generated = aiCell !== 'no';  // blank / "yes" / anything else => AI-generated
+  var first_comment = (row[3] || '').toString().trim();  // optional, column D
   sheet.deleteRow(2);
 
   if (!post) return { post: null, image: null, ai_generated: true };
@@ -245,12 +254,14 @@ function popNextPost() {
     mediaUrl = getFileUrlByName(imageName);
   }
   if (mediaUrl && isVideoName(imageName)) {
-    return { post: post, video: mediaUrl, image: null, ai_generated: ai_generated };
+    return { post: post, video: mediaUrl, image: null, ai_generated: ai_generated,
+             first_comment: first_comment };
   }
   if (!mediaUrl) {
     mediaUrl = getRandomImage();
   }
-  return { post: post, image: mediaUrl, video: null, ai_generated: ai_generated };
+  return { post: post, image: mediaUrl, video: null, ai_generated: ai_generated,
+           first_comment: first_comment };
 }
 
 function peekMorningPost() {
