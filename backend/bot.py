@@ -17,6 +17,8 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 
+import subprocess
+
 import requests
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
@@ -41,6 +43,9 @@ REELS_UPLOAD = "https://rupload.facebook.com/video-upload/v27.0"
 # TikTok (through Buffer) takes no cover image, only a frame of the video:
 # the frame this many milliseconds in becomes the cover.
 TIKTOK_COVER_MS = 1070
+# The Shorts feed picks its own frame and ignores thumbnails.set, so a video
+# with a thumbnail goes to YouTube with that image as a still this long first.
+YOUTUBE_INTRO_SEC = 0.4
 THREADS = "https://graph.threads.com/v1.0"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 BUFFER_API = "https://api.buffer.com"
@@ -89,6 +94,62 @@ def _download_image(url: str) -> bytes:
     if not resp.headers.get("Content-Type", "").startswith("image/"):
         return b""
     return resp.content
+
+
+def _ffmpeg_exe() -> str:
+    """Path of an ffmpeg binary: the system one, else imageio-ffmpeg's."""
+    import shutil
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _add_image_intro(video_path: str, image: bytes, seconds: float) -> str:
+    """Write a copy of the video that opens with `image` as a still for
+    `seconds` (silent), and return its path. Raises on any failure."""
+    ffmpeg = _ffmpeg_exe()
+    probe = subprocess.run([ffmpeg, "-hide_banner", "-i", video_path],
+                           capture_output=True, text=True, timeout=60).stderr
+    fps = re.search(r"([\d.]+) fps", probe)
+    fps = fps.group(1) if fps else "30"
+    has_audio = "Audio:" in probe
+    fd, img_path = tempfile.mkstemp(suffix=".img")
+    os.close(fd)
+    fd, out_path = tempfile.mkstemp(suffix=".mp4")
+    os.close(fd)
+    try:
+        with open(img_path, "wb") as f:
+            f.write(image)
+        sec = f"{seconds:.2f}"
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+               "-i", video_path,
+               "-loop", "1", "-framerate", fps, "-t", sec, "-i", img_path,
+               "-f", "lavfi", "-t", sec, "-i", "anullsrc=r=48000:cl=stereo"]
+        # Scale the image to the video's own size, then join still + video.
+        graph = (f"[1:v][0:v]scale2ref=flags=lanczos[iv0][mv0];"
+                 f"[iv0]setsar=1,fps={fps},format=yuv420p[iv];"
+                 f"[mv0]setsar=1,fps={fps},format=yuv420p[mv];")
+        if has_audio:
+            graph += ("[0:a]aresample=48000,aformat=channel_layouts=stereo[ma];"
+                      "[iv][2:a][mv][ma]concat=n=2:v=1:a=1[v][a]")
+            maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            graph += "[iv][mv]concat=n=2:v=1:a=0[v]"
+            maps = ["-map", "[v]"]
+        cmd += ["-filter_complex", graph, *maps,
+                "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                "-profile:v", "high", "-movflags", "+faststart", out_path]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode != 0 or not os.path.getsize(out_path):
+            raise RuntimeError((result.stderr or "ffmpeg failed").strip()[-300:])
+        return out_path
+    except Exception:
+        os.remove(out_path)
+        raise
+    finally:
+        os.remove(img_path)
 
 
 class TenantBot:
@@ -996,6 +1057,19 @@ class TenantBot:
                 self._log("error", "YouTube: downloaded video is empty.")
                 return False
             self._log("info", "YouTube: downloaded %.1f MB from Drive.", size / 1e6)
+
+            # Step 1b: with a thumbnail, open the video with it (Shorts feed).
+            # Any failure keeps the original video.
+            if thumbnail_url:
+                try:
+                    image = _download_image(thumbnail_url)
+                    if image:
+                        intro_path = _add_image_intro(tmp_path, image, YOUTUBE_INTRO_SEC)
+                        os.remove(tmp_path)
+                        tmp_path = intro_path
+                        self._log("info", "YouTube: added a %.1fs thumbnail intro.", YOUTUBE_INTRO_SEC)
+                except Exception as e:
+                    self._log("warning", "YouTube: thumbnail intro skipped: %s", e)
 
             # Step 2: chunked resumable upload via the official client.
             body = {

@@ -124,6 +124,9 @@ Facebook (`/{video_id}/thumbnails` before the reel's finish step), Instagram
 (`cover_url`) and YouTube (`thumbnails.set`, needs a phone-verified channel).
 Threads has no cover option; TikTok (Buffer) only takes a frame, always
 `TIKTOK_COVER_MS` (1070 ms). A thumbnail failure only logs; the post still goes out.
+The Shorts feed ignores `thumbnails.set`, so YouTube also gets a copy that opens
+with the thumbnail as a silent still (`YOUTUBE_INTRO_SEC`, 0.4 s; ffmpeg from
+the system or the `imageio-ffmpeg` package). If that fails, the original goes up.
 
 ## Reseller Tenants: Operator Recognition
 
