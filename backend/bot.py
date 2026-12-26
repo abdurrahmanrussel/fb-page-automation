@@ -22,7 +22,7 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaFileUpload, MediaInMemoryUpload
 
 import memory
 from ai_engine import TenantAI
@@ -38,6 +38,9 @@ GRAPH = "https://graph.facebook.com/v25.0"
 # The Reels AI label (is_ai_generated) is documented for v27.0.
 GRAPH_REELS = "https://graph.facebook.com/v27.0"
 REELS_UPLOAD = "https://rupload.facebook.com/video-upload/v27.0"
+# TikTok (through Buffer) takes no cover image, only a frame of the video:
+# the frame this many milliseconds in becomes the cover.
+TIKTOK_COVER_MS = 1070
 THREADS = "https://graph.threads.com/v1.0"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 BUFFER_API = "https://api.buffer.com"
@@ -77,6 +80,15 @@ def _fix_image_url(url: str) -> str:
     if match:
         return f"https://drive.google.com/uc?export=download&id={match.group(1)}"
     return url
+
+
+def _download_image(url: str) -> bytes:
+    """Download a thumbnail image; return b"" when it isn't an image."""
+    resp = requests.get(url, timeout=60)
+    resp.raise_for_status()
+    if not resp.headers.get("Content-Type", "").startswith("image/"):
+        return b""
+    return resp.content
 
 
 class TenantBot:
@@ -502,9 +514,10 @@ class TenantBot:
 
     # ── Scheduled daily posts ──────────────────────────────────────────────────
 
-    def _post_to_page(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True):
+    def _post_to_page(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True,
+                      thumbnail_url: str = None):
         if video_url:
-            return self._post_fb_video(message, video_url, ai_generated)
+            return self._post_fb_video(message, video_url, ai_generated, thumbnail_url)
         elif image_url:
             resp = requests.post(
                 f"{GRAPH}/{self.t.page_id}/photos",
@@ -523,6 +536,27 @@ class TenantBot:
             return str(post_id) if post_id else True
         self._log("error", "Auto-post failed: %s", resp.text)
         return False
+
+    def _set_fb_thumbnail(self, video_id: str, thumbnail_url: str):
+        """Set the reel's cover image before it is published. A failure only
+        logs: the reel then goes out with Facebook's own cover."""
+        try:
+            image = _download_image(thumbnail_url)
+            if not image:
+                self._log("warning", "FB thumbnail skipped: the link is not an image.")
+                return
+            resp = requests.post(
+                f"{GRAPH}/{video_id}/thumbnails",
+                data={"is_preferred": "true", "access_token": self.t.page_access_token},
+                files={"source": ("thumbnail.jpg", image, "image/jpeg")},
+                timeout=60,
+            )
+            if resp.ok:
+                self._log("info", "FB thumbnail set.")
+            else:
+                self._log("warning", "FB thumbnail failed: %s", resp.text[:300])
+        except Exception as e:
+            self._log("warning", "FB thumbnail error: %s", type(e).__name__)
 
     def _poll_fb_reel(self, video_id: str, max_wait: int = 300, interval: int = 10) -> str:
         """Wait for a finished reel to go live: "published", "error" or "timeout"."""
@@ -548,7 +582,8 @@ class TenantBot:
             time.sleep(interval)
         return "timeout"
 
-    def _post_fb_video(self, message: str, video_url: str, ai_generated: bool) -> bool:
+    def _post_fb_video(self, message: str, video_url: str, ai_generated: bool,
+                       thumbnail_url: str = None) -> bool:
         """Publish a video to the Facebook Page as a Reel.
 
         Uses the Reels flow (start, upload, finish) because `is_ai_generated` is
@@ -585,6 +620,9 @@ class TenantBot:
             )
             if not (resp.ok and resp.json().get("success")):
                 raise RuntimeError(f"upload failed: {resp.text[:300]}")
+
+            if thumbnail_url:
+                self._set_fb_thumbnail(video_id, thumbnail_url)
 
             finishing = True
             resp = requests.post(
@@ -703,7 +741,8 @@ class TenantBot:
             self._log("error", "Failed to resolve Instagram user ID: %s", e)
         return ""
 
-    def _post_to_instagram(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True):
+    def _post_to_instagram(self, message: str, image_url: str = None, video_url: str = None, ai_generated: bool = True,
+                           thumbnail_url: str = None):
         """Cross-post to Instagram. Requires media (IG has no text-only posts):
         an image becomes a single-image post, a video becomes a Reel."""
         if not image_url and not video_url:
@@ -723,6 +762,8 @@ class TenantBot:
             if video_url:
                 data["media_type"] = "REELS"
                 data["video_url"] = video_url
+                if thumbnail_url:
+                    data["cover_url"] = thumbnail_url
             else:
                 data["image_url"] = image_url
             resp = requests.post(
@@ -876,7 +917,24 @@ class TenantBot:
         return build("youtube", "v3", credentials=self._yt_creds,
                      cache_discovery=False)
 
-    def _post_to_youtube(self, message: str, video_url: str = None, ai_generated: bool = True):
+    def _set_youtube_thumbnail(self, youtube, video_id: str, thumbnail_url: str):
+        """Set a custom thumbnail (the channel must be phone-verified; the
+        image must be JPG or PNG under 2 MB). A failure only logs."""
+        try:
+            image = _download_image(thumbnail_url)
+            if not image:
+                self._log("warning", "YouTube thumbnail skipped: the link is not an image.")
+                return
+            mime = "image/png" if image[:4] == b"\x89PNG" else "image/jpeg"
+            youtube.thumbnails().set(
+                videoId=video_id, media_body=MediaInMemoryUpload(image, mimetype=mime),
+            ).execute()
+            self._log("info", "YouTube thumbnail set.")
+        except Exception as e:
+            self._log("warning", "YouTube thumbnail failed: %s", e)
+
+    def _post_to_youtube(self, message: str, video_url: str = None, ai_generated: bool = True,
+                         thumbnail_url: str = None):
         """Cross-post a video to YouTube (YouTube Data API v3).
 
         Unlike FB/IG/Threads (which fetch a public file_url themselves), YouTube
@@ -964,6 +1022,8 @@ class TenantBot:
                               int(status.progress() * 100))
             vid = response.get("id", "")
             self._log("info", "YouTube video published. ID: %s", vid)
+            if thumbnail_url and vid:
+                self._set_youtube_thumbnail(youtube, vid, thumbnail_url)
             return True
         except HttpError as e:
             self._log("error", "YouTube API error: %s", e)
@@ -1063,7 +1123,8 @@ class TenantBot:
                 {"input": {
                     "channelId": self.t.buffer_tiktok_channel_id,
                     "text": (message or "")[:2200],
-                    "assets": [{"video": {"id": asset_id}}],
+                    "assets": [{"video": {"id": asset_id,
+                                          "metadata": {"thumbnailOffset": TIKTOK_COVER_MS}}}],
                     "mode": "shareNow",
                     "schedulingType": "automatic",
                     "needsApproval": False,
@@ -1097,9 +1158,11 @@ class TenantBot:
     def _get_next_post(self):
         """Fetch next queued post from the tenant's Google Sheet queue.
 
-        Returns (post, image_url, video_url, ai_generated, first_comment).
+        Returns (post, image_url, video_url, ai_generated, first_comment, thumbnail_url).
         `first_comment` (column D, optional) is posted as the page's own first
-        comment on Facebook and Instagram right after publishing. The Apps Script
+        comment on Facebook and Instagram right after publishing.
+        `thumbnail_url` (column E, optional, videos only) is the cover image on
+        Facebook, Instagram and YouTube; Threads and TikTok go without it. The Apps Script
         inspects the media filename in column B and returns `image` for image
         files or `video` for video files (e.g. a generated .mp4 reel uploaded
         to the Drive folder); exactly one of the two is set. `ai_generated`
@@ -1108,7 +1171,7 @@ class TenantBot:
         """
         if not self.t.google_script_url:
             self._log("error", "GOOGLE_SCRIPT_URL env var not set for tenant.")
-            return None, None, None, True, None
+            return None, None, None, True, None, None
         try:
             resp = requests.get(self.t.google_script_url, timeout=20)
             resp.raise_for_status()
@@ -1125,16 +1188,20 @@ class TenantBot:
             else:
                 ai_generated = str(ai_raw).strip().lower() != "no"
             first_comment = str(data.get("first_comment") or "").strip() or None
+            thumbnail = _fix_image_url(data.get("thumbnail") or "") or None
+            if not video:
+                thumbnail = None
             if post:
                 kind = "video" if video else ("image" if image else "text")
-                self._log("info", "Got post from sheet (%s, ai=%s, first comment=%s): %.60s...",
-                          kind, ai_generated, "yes" if first_comment else "no", post)
+                self._log("info", "Got post from sheet (%s, ai=%s, first comment=%s, thumbnail=%s): %.60s...",
+                          kind, ai_generated, "yes" if first_comment else "no",
+                          "yes" if thumbnail else "no", post)
             else:
                 self._log("info", "Sheet empty — no post to publish.")
-            return post, image, video, ai_generated, first_comment
+            return post, image, video, ai_generated, first_comment, thumbnail
         except Exception as e:
             self._log("error", "Sheet fetch failed: %s", e)
-            return None, None, None, True, None
+            return None, None, None, True, None, None
 
     def _get_next_ai_post(self):
         """Fetch a random Drive topic+image, then AI-generate the caption from the topic name."""
@@ -1264,7 +1331,7 @@ class TenantBot:
                 continue
             self._posted_today.add(post_time)
 
-            first_comment = None
+            first_comment = thumbnail_url = None
             if self.t.post_plan:
                 post_text, image_url, video_url = self._get_planned_post(post_time)
                 ai_generated = True  # bot-authored captions are AI-generated
@@ -1275,11 +1342,12 @@ class TenantBot:
                 post_text, image_url, video_url = self._get_next_ai_post()
                 ai_generated = True  # bot-authored captions are AI-generated
             else:
-                post_text, image_url, video_url, ai_generated, first_comment = self._get_next_post()
+                post_text, image_url, video_url, ai_generated, first_comment, thumbnail_url = self._get_next_post()
             if not post_text:
                 self._log("info", "No post available for %s — skipping.", post_time)
                 continue
-            self._publish_everywhere(post_text, image_url, video_url, ai_generated, first_comment)
+            self._publish_everywhere(post_text, image_url, video_url, ai_generated, first_comment,
+                                     thumbnail_url)
             self._log("info", "Auto-post done at %s.", post_time)
 
     def _post_first_comment(self, label, object_id, edge, message):
@@ -1298,13 +1366,15 @@ class TenantBot:
         except Exception as e:
             self._log("error", "%s first comment error: %s", label, type(e).__name__)
 
-    def _publish_everywhere(self, post_text, image_url, video_url, ai_generated, first_comment=None):
-        """Post to the FB page and every enabled cross-post platform."""
-        fb_id = self._post_to_page(post_text, image_url, video_url, ai_generated)
+    def _publish_everywhere(self, post_text, image_url, video_url, ai_generated, first_comment=None,
+                            thumbnail_url=None):
+        """Post to the FB page and every enabled cross-post platform.
+        `thumbnail_url` (optional) is the cover on Facebook, Instagram and YouTube."""
+        fb_id = self._post_to_page(post_text, image_url, video_url, ai_generated, thumbnail_url)
         if first_comment and isinstance(fb_id, str):
             self._post_first_comment("Facebook", fb_id, "comments", first_comment)
         if self.t.instagram_enabled:
-            ig_id = self._post_to_instagram(post_text, image_url, video_url, ai_generated)
+            ig_id = self._post_to_instagram(post_text, image_url, video_url, ai_generated, thumbnail_url)
             if first_comment and isinstance(ig_id, str):
                 self._post_first_comment("Instagram", ig_id, "comments", first_comment)
         if self.t.threads_enabled:
@@ -1315,7 +1385,7 @@ class TenantBot:
             # blocks the 5s comment/inbox poll loop.
             threading.Thread(
                 target=self._post_to_youtube,
-                args=(post_text, video_url, ai_generated),
+                args=(post_text, video_url, ai_generated, thumbnail_url),
                 daemon=True,
             ).start()
         if self.t.tiktok_enabled:

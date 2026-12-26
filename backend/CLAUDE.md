@@ -118,6 +118,13 @@ A non-empty D is posted by the page as its own first comment on Facebook and
 Instagram right after publishing (`_post_first_comment`). Older script
 versions don't return `first_comment`; the bot then just skips the comment.
 
+E Thumbnail (optional, videos only) = an image file name in the Drive folder;
+the script returns it as `thumbnail` (a download link). It becomes the cover on
+Facebook (`/{video_id}/thumbnails` before the reel's finish step), Instagram
+(`cover_url`) and YouTube (`thumbnails.set`, needs a phone-verified channel).
+Threads has no cover option; TikTok (Buffer) only takes a frame, always
+`TIKTOK_COVER_MS` (1070 ms). A thumbnail failure only logs; the post still goes out.
+
 ## Reseller Tenants: Operator Recognition
 
 `rahul-hasan-offer-point`, `banglalink-drive`, `sokol-sim-offer` sell

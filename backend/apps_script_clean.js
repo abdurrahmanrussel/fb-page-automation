@@ -4,8 +4,12 @@
 //            "no" = not AI-generated, no AI-disclosure flag sent)
 // Column D = First_Comment (optional): the bot posts it as the page's own first
 //            comment on Facebook and Instagram. Sent as `comment` on add.
+// Column E = Thumbnail (optional, videos only): an image file name in the Drive
+//            folder. The bot uses it as the cover on Facebook, Instagram and
+//            YouTube. Sent as `thumb` on add; returned as `thumbnail` (a link).
 // Endpoints:
-//   GET  ?action=add&post=...&image=01.jpg&ai=yes&comment=...  -> append post (comment optional)
+//   GET  ?action=add&post=...&image=01.jpg&ai=yes&comment=...&thumb=cover.jpg
+//                                            -> append post (comment, thumb optional)
 //   GET  ?action=list                        -> list all queued posts
 //   GET  ?action=clear                       -> delete all queued posts
 //   GET  ?                                    -> pop next post + media, delete row
@@ -76,7 +80,8 @@ function doGet(e) {
   var result;
 
   if (action === 'add') {
-    result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai, null, e.parameter.comment);
+    result = addPost(e.parameter.post, e.parameter.image, e.parameter.ai, null, e.parameter.comment,
+                     e.parameter.thumb);
   } else if (action === 'morning') {
     result = peekMorningPost();
   } else if (action === 'clips') {
@@ -107,7 +112,7 @@ function doPost(e) {
       // Queue only, no upload: image = a Drive file name or a public https
       // link (the morning video is served by the daily-calendar service).
       return jsonOut(addPost(String(p.post || ''), String(p.image || ''),
-                             p.ai, p.queue, p.comment));
+                             p.ai, p.queue, p.comment, p.thumb));
     }
     if (!p.file_b64) {
       return jsonOut({ status: 'error', message: 'Missing file_b64 form field.', receivedKeys: Object.keys(p) });
@@ -135,7 +140,7 @@ function doPost(e) {
     var result = { status: 'uploaded', name: file.getName(), id: file.getId(), url: driveDownloadUrl(file) };
     if (p.post) {
       var aiVal = (p.ai === undefined || p.ai === null || p.ai === '') ? 'yes' : String(p.ai);
-      var addRes = addPost(String(p.post), file.getName(), aiVal, p.queue, p.comment);
+      var addRes = addPost(String(p.post), file.getName(), aiVal, p.queue, p.comment, p.thumb);
       if (addRes && addRes.status === 'added') {
         result.status = 'added';
       } else {
@@ -176,7 +181,7 @@ function getOrCreateSubfolder(parent, name) {
 function ensureHeaders() {
   var sheet = getSheet();
   var lastCol = sheet.getLastColumn();
-  var readCols = Math.max(4, lastCol);
+  var readCols = Math.max(5, lastCol);
   var row1 = sheet.getRange(1, 1, 1, readCols).getValues()[0];
   if (row1[0] === 'Post' && row1[1] === 'Image') {
     // Header row exists — just add any missing headers.
@@ -186,20 +191,25 @@ function ensureHeaders() {
     if (row1[3] !== 'First_Comment') {
       sheet.getRange(1, 4, 1, 1).setValue('First_Comment');
     }
+    if (row1[4] !== 'Thumbnail') {
+      sheet.getRange(1, 5, 1, 1).setValue('Thumbnail');
+    }
   } else {
-    // No proper header — insert one with all 4 columns.
+    // No proper header — insert one with all 5 columns.
     sheet.insertRowBefore(1);
-    sheet.getRange(1, 1, 1, 4).setValues([['Post', 'Image', 'AI_Made?', 'First_Comment']]);
+    sheet.getRange(1, 1, 1, 5).setValues([['Post', 'Image', 'AI_Made?', 'First_Comment', 'Thumbnail']]);
   }
 }
 
 // comment (optional) = column D, posted by the bot as the first comment.
-function addPost(post, image, ai, queue, comment) {
+// thumb (optional) = column E, an image file name used as the video's cover.
+function addPost(post, image, ai, queue, comment, thumb) {
   if (!post) return { status: 'error', message: 'Missing post param' };
   var sheet = getSheet(queue);
   var aiVal = (ai === undefined || ai === null || ai === '') ? 'yes' : ai;
   // Leading ' keeps the comment as plain text ("017..." stays, "=..." is no formula).
-  sheet.appendRow([post, image || '', aiVal, comment ? "'" + String(comment) : '']);
+  sheet.appendRow([post, image || '', aiVal, comment ? "'" + String(comment) : '',
+                   thumb ? String(thumb) : '']);
   return { status: 'added' };
 }
 
@@ -207,14 +217,15 @@ function listPosts(queue) {
   var sheet = getSheet(queue);
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { posts: [] };
-  var readCols = Math.max(4, sheet.getLastColumn());
+  var readCols = Math.max(5, sheet.getLastColumn());
   var values = sheet.getRange(2, 1, lastRow - 1, readCols).getValues();
   var posts = [];
   for (var i = 0; i < values.length; i++) {
     if (values[i][0] !== '' && values[i][0] !== null) {
       var aiCell = (values[i][2] || '').toString().trim().toLowerCase();
       posts.push({ post: values[i][0], image: values[i][1] || '', ai_generated: aiCell !== 'no',
-                   first_comment: (values[i][3] || '').toString() });
+                   first_comment: (values[i][3] || '').toString(),
+                   thumbnail: (values[i][4] || '').toString() });
     }
   }
   return { posts: posts };
@@ -234,13 +245,14 @@ function popNextPost() {
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return { post: null, image: null, ai_generated: true };
 
-  var readCols = Math.max(4, sheet.getLastColumn());
+  var readCols = Math.max(5, sheet.getLastColumn());
   var row = sheet.getRange(2, 1, 1, readCols).getValues()[0];
   var post = row[0];
   var imageName = row[1] || '';
   var aiCell = (row[2] || '').toString().trim().toLowerCase();
   var ai_generated = aiCell !== 'no';  // blank / "yes" / anything else => AI-generated
   var first_comment = (row[3] || '').toString().trim();  // optional, column D
+  var thumbName = (row[4] || '').toString().trim();      // optional, column E
   sheet.deleteRow(2);
 
   if (!post) return { post: null, image: null, ai_generated: true };
@@ -254,8 +266,9 @@ function popNextPost() {
     mediaUrl = getFileUrlByName(imageName);
   }
   if (mediaUrl && isVideoName(imageName)) {
+    var thumbUrl = (thumbName && isImageName(thumbName)) ? getFileUrlByName(thumbName) : null;
     return { post: post, video: mediaUrl, image: null, ai_generated: ai_generated,
-             first_comment: first_comment };
+             first_comment: first_comment, thumbnail: thumbUrl };
   }
   if (!mediaUrl) {
     mediaUrl = getRandomImage();
