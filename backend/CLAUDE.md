@@ -17,6 +17,8 @@ For every tenant the bot:
   the draft is sent
 - Replies to **Messenger inbox** messages (with conversation history).
   Instagram DMs are not handled (the page token lacks `instagram_manage_messages`)
+  `inbox_replies: false` in the tenant YAML turns these off (default on; off for
+  Prime Seed); comment replies and posts keep running
 - Publishes **scheduled auto-posts** — three modes, chosen per tenant (see below)
 - Serves a **canned list/pricing response** when pricing keywords are detected (no AI)
 

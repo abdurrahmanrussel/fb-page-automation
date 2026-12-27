@@ -107,6 +107,9 @@ class Tenant:
     catalog_url: str = ""
     # Check each AI reply once more (spelling, facts, tone) before sending.
     review_replies: bool = False
+    # Answer Messenger inbox messages. Off: the bot never reads or answers the
+    # inbox; comment replies and posts are not affected.
+    inbox_replies: bool = True
 
     # Business identity
     contact_number: str = ""
@@ -196,6 +199,7 @@ class Tenant:
             pricing_sheet_url=data.get("pricing_sheet_url", ""),
             catalog_url=data.get("catalog_url", ""),
             review_replies=bool(data.get("review_replies", False)),
+            inbox_replies=bool(data.get("inbox_replies", True)),
             contact_number=data.get("contact_number", ""),
             email=data.get("email", ""),
             location=data.get("location", ""),

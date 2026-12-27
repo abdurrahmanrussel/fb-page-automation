@@ -419,6 +419,8 @@ class TenantBot:
         return list(reversed(resp.json().get("data", [])))
 
     def check_inbox(self, reply=True):
+        if not self.t.inbox_replies:
+            return
         conversations = self._get_conversations()
 
         if not reply:

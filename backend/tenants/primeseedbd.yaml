@@ -52,6 +52,9 @@ website: https://primeseedbd.com
 catalog_url: https://drive.google.com/uc?export=download&id=1vT_fQTc6RVGu-jzw87Q5nP596Ul0ekDd
 # Every AI reply is checked once more before sending (spelling, facts, tone).
 review_replies: true
+# Messenger inbox replies are off: a person answers messages. Comment replies
+# stay on. Set to true to turn the AI back on for messages.
+inbox_replies: false
 # TODO: replace with real payment number (bKash/Nagad/Rocket)
 payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 
