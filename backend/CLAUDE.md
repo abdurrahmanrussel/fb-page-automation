@@ -253,9 +253,9 @@ window after the scheduled time — if the bot wasn't running during that
 window (e.g. mid-deploy), that slot is silently skipped for the day, no
 catch-up. Content source depends on the tenant's auto-post mode (see above).
 
-## Morning Video (Prime Seed BD, 06:00 BD)
+## Morning Video (Prime Seed BD, 08:50 BD)
 Separate from the auto-post slots above. Only tenants with `morning_post:
-"HH:MM"` in their YAML use it (today: `primeseedbd`, `"06:00"`). Invalid or
+"HH:MM"` in their YAML use it (today: `primeseedbd`, `"08:50"`). Invalid or
 unquoted values are normalised or turn the slot off (`tenant._parse_hhmm`);
 they never break the poll loop.
 

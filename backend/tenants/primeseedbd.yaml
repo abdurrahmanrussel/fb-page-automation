@@ -55,21 +55,18 @@ review_replies: true
 # TODO: replace with real payment number (bKash/Nagad/Rocket)
 payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 
-# Daily auto-post schedule (Bangladesh time, UTC+6) — 7 posts/day
+# Daily auto-post schedule (Bangladesh time, UTC+6) — 4 posts/day
 # Daily morning video (BD time). Made by the separate daily-calendar service,
 # which uploads it into the Drive subfolder "Daily Morning" and the Sheet's
 # "Morning" tab. Posted to every enabled platform; the afternoon queue below
 # is not touched.
-morning_post: "06:00"
+morning_post: "08:50"
 
 auto_posts:
-  - "14:00"
-  - "15:00"
-  - "16:00"
-  - "17:00"
-  - "18:00"
-  - "19:00"
-  - "20:00"
+  - "12:55"
+  - "16:55"
+  - "19:20"
+  - "21:20"
 
 ai:
   model: openai/gpt-oss-120b
