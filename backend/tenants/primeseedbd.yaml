@@ -68,10 +68,9 @@ payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 morning_post: ""
 
 auto_posts:
-  - "14:55"
-  - "15:20"   # one-time extra slot on 2026-12-29; remove after it posts
-  - "17:55"
-  - "20:55"
+  - "13:45"
+  - "17:30"
+  - "20:25"
 
 ai:
   model: openai/gpt-oss-120b
