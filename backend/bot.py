@@ -1353,6 +1353,92 @@ class TenantBot:
                                      thumbnail_url)
             self._log("info", "Auto-post done at %s.", post_time)
 
+    def _post_fb_story(self, video_bytes: bytes):
+        """Share a video to the Facebook Page's Story (start, upload, finish).
+        The bytes are uploaded directly, as for Reels, because Meta can't fetch
+        Drive links."""
+        token = self.t.page_access_token
+        edge = f"{GRAPH_REELS}/{self.t.page_id}/video_stories"
+        try:
+            resp = requests.post(edge, data={"upload_phase": "start", "access_token": token}, timeout=60)
+            body = resp.json() if resp.ok else {}
+            video_id = body.get("video_id")
+            if not video_id:
+                self._log("error", "FB Story start failed: %s", resp.text[:300])
+                return False
+            upload_url = body.get("upload_url") or f"{REELS_UPLOAD}/{video_id}"
+            resp = requests.post(
+                upload_url,
+                headers={
+                    "Authorization": f"OAuth {token}",
+                    "Content-Type": "application/octet-stream",
+                    "offset": "0",
+                    "file_size": str(len(video_bytes)),
+                },
+                data=video_bytes,
+                timeout=300,
+            )
+            if not (resp.ok and resp.json().get("success")):
+                self._log("error", "FB Story upload failed: %s", resp.text[:300])
+                return False
+            resp = requests.post(
+                edge,
+                data={"upload_phase": "finish", "video_id": video_id, "access_token": token},
+                timeout=60,
+            )
+            if resp.ok and resp.json().get("success"):
+                self._log("info", "FB Story published. ID: %s", resp.json().get("post_id", video_id))
+                return True
+            self._log("error", "FB Story finish failed: %s", resp.text[:300])
+        except Exception as e:
+            self._log("error", "FB Story error: %s", type(e).__name__)
+        return False
+
+    def _post_ig_story(self, video_url: str):
+        """Share a video to the Instagram Story (container, wait, publish)."""
+        ig_user_id = self.t.instagram_user_id or self._get_instagram_user_id()
+        if not ig_user_id:
+            return False
+        token = self.t.page_access_token
+        try:
+            resp = requests.post(
+                f"{GRAPH}/{ig_user_id}/media",
+                data={"media_type": "STORIES", "video_url": video_url, "access_token": token},
+                timeout=60,
+            )
+            container_id = resp.json().get("id", "") if resp.ok else ""
+            if not container_id:
+                self._log("error", "IG Story container failed: %s", resp.text[:300])
+                return False
+            if not self._poll_container(container_id, GRAPH, token, "status_code", "IG story"):
+                return False
+            resp = requests.post(
+                f"{GRAPH}/{ig_user_id}/media_publish",
+                data={"creation_id": container_id, "access_token": token},
+                timeout=30,
+            )
+            if resp.ok:
+                self._log("info", "IG Story published. ID: %s", resp.json().get("id", ""))
+                return True
+            self._log("error", "IG Story publish failed: %s", resp.text[:300])
+        except Exception as e:
+            self._log("error", "IG Story error: %s", type(e).__name__)
+        return False
+
+    def _post_stories(self, video_url: str):
+        """Share the post's video as a Story on Facebook and Instagram."""
+        try:
+            video = requests.get(video_url, timeout=120)
+            video.raise_for_status()
+            if not video.headers.get("Content-Type", "").startswith("video/"):
+                raise RuntimeError("Drive did not return a video file")
+        except Exception as e:
+            self._log("error", "Story skipped, video download failed: %s", type(e).__name__)
+            return
+        self._post_fb_story(video.content)
+        if self.t.instagram_enabled:
+            self._post_ig_story(video_url)
+
     def _post_first_comment(self, label, object_id, edge, message):
         """Add the page's own first comment under a post it just published."""
         try:
@@ -1391,6 +1477,9 @@ class TenantBot:
                 args=(post_text, video_url, ai_generated, thumbnail_url),
                 daemon=True,
             ).start()
+        if self.t.stories_enabled and video_url:
+            # Same video as a Story on Facebook and Instagram, off the poll loop.
+            threading.Thread(target=self._post_stories, args=(video_url,), daemon=True).start()
         if self.t.tiktok_enabled:
             # Upload + publish can take minutes, so keep it off the poll loop.
             threading.Thread(

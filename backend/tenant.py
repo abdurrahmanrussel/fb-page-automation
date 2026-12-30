@@ -96,6 +96,9 @@ class Tenant:
     buffer_organization_id: str = ""
     buffer_tiktok_channel_id: str = ""
 
+    # Share each video post as a Facebook and Instagram Story too.
+    stories_enabled: bool = False
+
     # Google Sheets content queue
     google_script_url: str = ""
     # Live operator pricing sheet (public CSV export, no auth) — injected as
@@ -193,6 +196,7 @@ class Tenant:
             youtube_client_secret=_env(data.get("youtube_client_secret_env")),
             youtube_refresh_token=_env(data.get("youtube_refresh_token_env")),
             tiktok_enabled=data.get("tiktok_enabled", False),
+            stories_enabled=data.get("stories_enabled", False),
             buffer_api_key=_env(data.get("buffer_api_key_env")),
             buffer_organization_id=data.get("buffer_organization_id", ""),
             buffer_tiktok_channel_id=data.get("buffer_tiktok_channel_id", ""),

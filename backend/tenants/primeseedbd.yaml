@@ -34,6 +34,9 @@ youtube_client_id_env: PRIMESEEDBD_YOUTUBE_CLIENT_ID
 youtube_client_secret_env: PRIMESEEDBD_YOUTUBE_CLIENT_SECRET
 youtube_refresh_token_env: PRIMESEEDBD_YOUTUBE_REFRESH_TOKEN
 
+# Share each video post as a Facebook and Instagram Story too.
+stories_enabled: true
+
 # Cross-post to TikTok through Buffer (https://publish.buffer.com).
 tiktok_enabled: true
 buffer_api_key_env: PRIMESEEDBD_BUFFER_API_KEY
