@@ -77,7 +77,6 @@ auto_posts:
   - "13:45"
   - "17:50"
   - "20:25"
-  - "23:20"
 
 ai:
   model: openai/gpt-oss-120b
