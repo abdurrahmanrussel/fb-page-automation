@@ -33,6 +33,8 @@ youtube_enabled: true
 youtube_client_id_env: PRIMESEEDBD_YOUTUBE_CLIENT_ID
 youtube_client_secret_env: PRIMESEEDBD_YOUTUBE_CLIENT_SECRET
 youtube_refresh_token_env: PRIMESEEDBD_YOUTUBE_REFRESH_TOKEN
+youtube_hashtags: "#টববাগান #ছাদবাগান #গাছের_যত্ন #PrimeSeedBD #Shorts"
+youtube_tags: [টববাগান, ছাদবাগান, গাছের যত্ন, বাগান টিপস, সবজি চাষ, কৃষি, bangla gardening, rooftop garden bangladesh, prime seed bd]
 
 # Share each video post as a Facebook and Instagram Story too.
 stories_enabled: true
@@ -71,8 +73,9 @@ payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 morning_post: ""
 
 auto_posts:
+  - "08:30"
   - "13:45"
-  - "17:30"
+  - "17:50"
   - "20:25"
 
 ai:

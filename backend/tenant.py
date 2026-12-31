@@ -88,6 +88,10 @@ class Tenant:
     youtube_client_id: str = ""
     youtube_client_secret: str = ""
     youtube_refresh_token: str = ""
+    # Shorts metadata: tags sent with every upload, and hashtags added to the
+    # end of the description when the caption doesn't already have them.
+    youtube_tags: list = field(default_factory=list)
+    youtube_hashtags: str = ""
 
     # TikTok cross-posting (optional), sent through Buffer: TikTok keeps posts
     # private when they come from an API app it hasn't audited.
@@ -195,6 +199,8 @@ class Tenant:
             youtube_client_id=_env(data.get("youtube_client_id_env")),
             youtube_client_secret=_env(data.get("youtube_client_secret_env")),
             youtube_refresh_token=_env(data.get("youtube_refresh_token_env")),
+            youtube_tags=data.get("youtube_tags", []) or [],
+            youtube_hashtags=data.get("youtube_hashtags", "") or "",
             tiktok_enabled=data.get("tiktok_enabled", False),
             stories_enabled=data.get("stories_enabled", False),
             buffer_api_key=_env(data.get("buffer_api_key_env")),

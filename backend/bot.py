@@ -979,6 +979,14 @@ class TenantBot:
             description = parts[1].strip() if len(parts) > 1 else ""
         if not title:
             title = caption[:100]
+        # Mark it as a Short: "#Shorts" at the end of the title, within 100 chars.
+        if "#shorts" not in title.lower():
+            title = title[:92].rstrip() + " #Shorts"
+        # Add the tenant's hashtags that the description doesn't have yet.
+        missing = [h for h in self.t.youtube_hashtags.split()
+                   if h.lower() not in description.lower()]
+        if missing:
+            description = (description + "\n\n" + " ".join(missing)).strip()
 
         tmp_path = None
         try:
@@ -1006,6 +1014,7 @@ class TenantBot:
                     "title": title,
                     "description": description,
                     "categoryId": "22",  # People & Blogs
+                    "tags": self.t.youtube_tags,
                 },
                 "status": {
                     "privacyStatus": "public",
