@@ -1332,10 +1332,19 @@ class TenantBot:
 
         now_minutes = now.hour * 60 + now.minute
 
+        weekday = now.strftime("%a").lower()  # "fri"
         for post_time in self.t.auto_posts:
             if post_time in self._posted_today:
                 continue
-            ph, pm = map(int, post_time.split(":"))
+            # A slot may name days: "14:10 fri" runs only on Friday,
+            # "13:45 not fri" runs every day except Friday.
+            hhmm, *days = post_time.split()
+            if days:
+                skip = days[0] == "not"
+                names = days[1:] if skip else days
+                if (weekday in names) == skip:
+                    continue
+            ph, pm = map(int, hhmm.split(":"))
             slot_minutes = ph * 60 + pm
             diff = now_minutes - slot_minutes
             # only fire within a 10-minute window after scheduled time

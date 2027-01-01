@@ -72,9 +72,11 @@ payment: "01720602400 — bKash/Nagad/Rocket (send money only)"
 # on (made by the daily-calendar service, Drive "Daily Morning" + "Morning" tab).
 morning_post: ""
 
+# A slot may name days: "14:10 fri" = Fridays only, "13:45 not fri" = all other days.
 auto_posts:
-  - "08:30"
-  - "13:45"
+  - "08:55"
+  - "13:45 not fri"
+  - "14:10 fri"
   - "17:50"
   - "20:25"
 
