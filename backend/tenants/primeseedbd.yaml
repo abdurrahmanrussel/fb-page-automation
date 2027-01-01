@@ -79,7 +79,6 @@ auto_posts:
   - "14:10 fri"
   - "17:50"
   - "20:25"
-  - "21:00 fri"   # one-time post on 2027-01-01: remove after tonight
 
 ai:
   model: openai/gpt-oss-120b
